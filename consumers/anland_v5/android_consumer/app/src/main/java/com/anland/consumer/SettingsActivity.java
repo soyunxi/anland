@@ -8,10 +8,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.text.Editable;
@@ -39,9 +43,12 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-
+import org.json.JSONArray;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -85,6 +92,22 @@ public class SettingsActivity extends Activity {
     private static final String DEFAULT_SOCKET_PATH = "/data/local/tmp/display_daemon.sock";
     private static final int UNBOUND = -1;
 
+    // FCL controller settings keys & styling constants
+    private static final String KEY_BOTTOM_MODE = MainActivity.KEY_BOTTOM_MODE;
+    private static final String KEY_FCL_ALWAYS = MainActivity.KEY_FCL_ALWAYS;
+    private static final String KEY_FCL_CONTROLLER = MainActivity.KEY_FCL_CONTROLLER;
+    private static final String KEY_FCL_CONTROLLER_PORTRAIT = MainActivity.KEY_FCL_CONTROLLER_PORTRAIT;
+    private static final String KEY_FCL_EDIT_REQUESTED = MainActivity.KEY_FCL_EDIT_REQUESTED;
+    private static final String KEY_FCL_EDIT_TARGET = MainActivity.KEY_FCL_EDIT_TARGET;
+    private static final String[] BUNDLED_CONTROLLER_IDS = {"00000000", "00000001", "899a1e2b"};
+    private static final int FCL_ACCENT = 0xFF3478F6;
+    private static final int FCL_ACCENT_SOFT = 0x1A3478F6;
+    private static final int FCL_CARD = 0xFFF7F9FC;
+    private static final int FCL_BORDER = 0xFFE2E7F0;
+    private static final int FCL_TEXT = 0xFF172033;
+    private static final int FCL_MUTED = 0xFF687386;
+    private String fclManageOrientation = "landscape";
+
     // ===== 新增：触摸板 Key =====
     private static final String KEY_TOUCHPAD_MODE = "touchpad_mode";
     private static final String KEY_MOUSE_ACCEL = "mouse_speed";
@@ -107,7 +130,7 @@ public class SettingsActivity extends Activity {
     // Which secondary page is on screen. Back walks up to the parent page;
     // Back from HOME exits the activity.
     private enum Page {
-        HOME, KEYBOARD, TOUCHPAD, CONNECTION, RESOLUTION, GENERAL,
+        HOME, KEYBOARD, FCL, TOUCHPAD, CONNECTION, RESOLUTION, GENERAL,
         IMMERSIVE, IMMERSIVE_INPUTS, PROJECTION
     }
     private Page currentPage = Page.HOME;
@@ -148,6 +171,8 @@ public class SettingsActivity extends Activity {
     // Custom extra-keys layout editor (JSON), and the SAF file-picker request code.
     private static final int REQ_EXPORT_HUD_LAYOUT = 2002;
     private static final int REQ_IMPORT_HUD_LAYOUT = 2003;
+    private static final int REQ_IMPORT_FCL_CONTROLLER = 2004;
+    private static final int REQ_EXPORT_FCL_CONTROLLER = 2005;
     private String pendingHudExport;
 
     @Override
@@ -222,6 +247,8 @@ public class SettingsActivity extends Activity {
 
         addCategoryRow(root, R.string.cat_keyboard_title,
             R.string.cat_keyboard_subtitle, this::showKeyboardPage);
+        addCategoryRow(root, R.string.section_fcl_controller,
+            R.string.cat_fcl_subtitle, this::showFclPage);
         addCategoryRow(root, R.string.cat_touchpad_title,
             R.string.cat_touchpad_subtitle, this::showTouchpadPage);
         addCategoryRow(root, R.string.section_connection,
@@ -328,6 +355,7 @@ public class SettingsActivity extends Activity {
     private void showPage(Page page) {
         switch (page) {
             case KEYBOARD: showKeyboardPage(); break;
+            case FCL: showFclPage(); break;
             case TOUCHPAD: showTouchpadPage(); break;
             case CONNECTION: showConnectionPage(); break;
             case RESOLUTION: showResolutionPage(); break;
@@ -338,6 +366,13 @@ public class SettingsActivity extends Activity {
             case HOME:
             default: showHome(); break;
         }
+    }
+
+    private void showFclPage() {
+        currentPage = Page.FCL;
+        LinearLayout root = newPage(R.string.section_fcl_controller);
+        buildFclSection(root);
+        setContent(root);
     }
 
     private void showKeyboardPage() {
@@ -2235,7 +2270,616 @@ public class SettingsActivity extends Activity {
             } catch (Exception e) {
                 Toast.makeText(this, R.string.hud_import_failed, Toast.LENGTH_SHORT).show();
             }
+        } else if (requestCode == REQ_IMPORT_FCL_CONTROLLER) {
+            importController(uri);
+        } else if (requestCode == REQ_EXPORT_FCL_CONTROLLER) {
+            exportController(uri);
         }
+    }
+
+    // =========================================================================
+    // FCL Controller Settings Page
+    // =========================================================================
+
+    private void buildFclSection(LinearLayout root) {
+        final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
+        // Card 1: Enable & foreground lock
+        LinearLayout enableCard = fclCard();
+        enableCard.addView(fclCardTitle(getString(R.string.section_fcl_controller)));
+        enableCard.addView(fclCardHint(getString(R.string.fcl_enable_hint)));
+
+        final Switch enableSwitch = new Switch(this);
+        boolean isFcl = MainActivity.MODE_FCL.equals(prefs.getString(KEY_BOTTOM_MODE, ""));
+        enableSwitch.setChecked(isFcl);
+        enableCard.addView(fclSwitchRow(
+                getString(R.string.fcl_enable_switch),
+                getString(R.string.fcl_controller_hint),
+                enableSwitch));
+
+        addFclDivider(enableCard);
+
+        final Switch alwaysSwitch = new Switch(this);
+        alwaysSwitch.setChecked(prefs.getBoolean(KEY_FCL_ALWAYS, false));
+        final LinearLayout alwaysRow = fclSwitchRow(
+                getString(R.string.fcl_always_switch),
+                getString(R.string.fcl_always_hint),
+                alwaysSwitch);
+        enableCard.addView(alwaysRow);
+
+        final Runnable syncEnableState = () -> {
+            boolean on = enableSwitch.isChecked();
+            alwaysSwitch.setEnabled(on);
+            alwaysRow.setClickable(on);
+            alwaysRow.setAlpha(on ? 1.0f : 0.45f);
+        };
+        syncEnableState.run();
+
+        enableSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            prefs.edit().putString(KEY_BOTTOM_MODE, checked ? MainActivity.MODE_FCL : "").apply();
+            syncEnableState.run();
+        });
+        alwaysSwitch.setOnCheckedChangeListener((btn, checked) ->
+                prefs.edit().putBoolean(KEY_FCL_ALWAYS, checked).apply());
+
+        addFclCard(root, enableCard);
+
+        // Card 2: Landscape / Portrait controller selection & layout actions
+        LinearLayout manageCard = fclCard();
+        manageCard.addView(fclCardTitle(getString(R.string.fcl_controller_label)));
+
+        LinearLayout segRow = new LinearLayout(this);
+        segRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        segLp.topMargin = dp(8);
+        segLp.bottomMargin = dp(10);
+
+        final Button landBtn = fclSegmentButton(getString(R.string.fcl_landscape_tab));
+        final Button portBtn = fclSegmentButton(getString(R.string.fcl_portrait_tab));
+        LinearLayout.LayoutParams halfLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfLp.setMarginEnd(dp(6));
+        segRow.addView(landBtn, halfLp);
+        segRow.addView(portBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        manageCard.addView(segRow, segLp);
+
+        final List<String> controllerIds = availableControllerIds();
+        List<String> displayNames = new ArrayList<>();
+        for (String id : controllerIds) {
+            displayNames.add(controllerDisplayName(id));
+        }
+
+        final Spinner ctrlSpinner = fclSettingsSpinner(displayNames);
+        manageCard.addView(ctrlSpinner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView ctrlMeta = new TextView(this);
+        ctrlMeta.setTextSize(12);
+        ctrlMeta.setTextColor(FCL_MUTED);
+        ctrlMeta.setPadding(dp(2), dp(6), dp(2), dp(10));
+        manageCard.addView(ctrlMeta);
+
+        final Button editBtn = fclActionButton(getString(R.string.fcl_edit_layout), true);
+        final Button addBtnBtn = fclActionButton(getString(R.string.fcl_add_button), false);
+        final Button moreBtn = fclActionButton(getString(R.string.fcl_more_actions), false);
+
+        final Runnable refreshSelection = () -> {
+            boolean isPort = "portrait".equals(fclManageOrientation);
+            setFclSegmentSelected(landBtn, !isPort);
+            setFclSegmentSelected(portBtn, isPort);
+            String curId = manageTargetControllerId();
+            int idx = controllerIds.indexOf(curId);
+            if (idx < 0 && !controllerIds.isEmpty()) idx = 0;
+            if (idx >= 0 && ctrlSpinner.getSelectedItemPosition() != idx) {
+                ctrlSpinner.setSelection(idx);
+            }
+            FclController loaded = FclController.load(this, curId);
+            if (loaded != null) {
+                StringBuilder sb = new StringBuilder();
+                if (!loaded.author.isEmpty()) sb.append("作者: ").append(loaded.author);
+                if (!loaded.version.isEmpty()) {
+                    if (sb.length() > 0) sb.append(" · ");
+                    sb.append("v").append(loaded.version);
+                }
+                if (!loaded.description.isEmpty()) {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(loaded.description);
+                }
+                ctrlMeta.setText(sb.length() > 0 ? sb.toString() : ("ID: " + loaded.id));
+            } else {
+                ctrlMeta.setText("ID: " + curId);
+            }
+        };
+
+        landBtn.setOnClickListener(v -> {
+            fclManageOrientation = "landscape";
+            refreshSelection.run();
+        });
+        portBtn.setOnClickListener(v -> {
+            fclManageOrientation = "portrait";
+            refreshSelection.run();
+        });
+
+        ctrlSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position < 0 || position >= controllerIds.size()) return;
+                String chosen = controllerIds.get(position);
+                if (chosen.equals(manageTargetControllerId())) return;
+                prefs.edit().putString(manageTargetKey(), chosen).apply();
+                refreshSelection.run();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+
+        refreshSelection.run();
+
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams actBtnLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        actBtnLp.setMarginEnd(dp(8));
+        actionRow.addView(editBtn, actBtnLp);
+        actionRow.addView(addBtnBtn, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        manageCard.addView(actionRow);
+
+        LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        moreLp.topMargin = dp(8);
+        manageCard.addView(moreBtn, moreLp);
+
+        editBtn.setOnClickListener(v -> {
+            String target = manageTargetControllerId();
+            prefs.edit()
+                    .putString(KEY_BOTTOM_MODE, MainActivity.MODE_FCL)
+                    .putBoolean(KEY_FCL_EDIT_REQUESTED, true)
+                    .putString(KEY_FCL_EDIT_TARGET, target)
+                    .apply();
+            finish();
+        });
+        addBtnBtn.setOnClickListener(v -> promptAddButton());
+        moreBtn.setOnClickListener(v -> showFclMoreActions());
+
+        addFclCard(root, manageCard);
+    }
+
+    private String manageTargetKey() {
+        return "portrait".equals(fclManageOrientation)
+                ? KEY_FCL_CONTROLLER_PORTRAIT : KEY_FCL_CONTROLLER;
+    }
+
+    private String manageTargetDefault() {
+        return "portrait".equals(fclManageOrientation)
+                ? MainActivity.DEFAULT_FCL_CONTROLLER_PORTRAIT : MainActivity.DEFAULT_FCL_CONTROLLER;
+    }
+
+    private String manageTargetControllerId() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(manageTargetKey(), manageTargetDefault());
+    }
+
+    private List<String> availableControllerIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        for (String id : BUNDLED_CONTROLLER_IDS) {
+            ids.add(id);
+        }
+        File dir = new File(getFilesDir(), FclController.ASSET_DIR);
+        File[] files = dir.isDirectory() ? dir.listFiles() : null;
+        if (files != null) {
+            Set<String> custom = new TreeSet<>();
+            for (File f : files) {
+                String n = f.getName();
+                if (f.isFile() && n.endsWith(".json")) {
+                    custom.add(n.substring(0, n.length() - 5));
+                }
+            }
+            ids.addAll(custom);
+        }
+        return new ArrayList<>(ids);
+    }
+
+    private String controllerDisplayName(String id) {
+        FclController ctrl = FclController.load(this, id);
+        if (ctrl == null || ctrl.name == null || ctrl.name.isEmpty()) {
+            return id;
+        }
+        return ctrl.name + " (" + id + ")";
+    }
+
+    private void showFclMoreActions() {
+        String[] items = new String[]{
+                getString(R.string.fcl_new_controller),
+                getString(R.string.fcl_import),
+                getString(R.string.fcl_export),
+                getString(R.string.fcl_reset_layout),
+                getString(R.string.fcl_delete_controller)
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.fcl_more_actions)
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: promptAddController(); break;
+                        case 1: launchFclImport(); break;
+                        case 2: launchFclExport(); break;
+                        case 3: resetManagedFclLayout(); break;
+                        case 4: promptDeleteController(); break;
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void promptAddButton() {
+        final String targetId = manageTargetControllerId();
+        final FclController ctrl = FclController.load(this, targetId);
+        if (ctrl == null) return;
+        EditText input = fclSettingsInput();
+        input.setHint("按钮文字 (例如: E / Space)");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        box.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.fcl_add_button)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    try {
+                        JSONObject group = ctrl.firstEditableGroupJson();
+                        if (group == null) return;
+                        JSONObject vd = group.optJSONObject("viewData");
+                        if (vd == null) {
+                            vd = new JSONObject();
+                            group.put("viewData", vd);
+                        }
+                        JSONArray list = vd.optJSONArray("buttonList");
+                        if (list == null) {
+                            list = new JSONArray();
+                            vd.put("buttonList", list);
+                        }
+                        String label = input.getText().toString().trim();
+                        list.put(FclController.newButtonJson(label.isEmpty() ? "Key" : label));
+                        if (ctrl.saveToFile(this)) {
+                            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                                    .putString(KEY_BOTTOM_MODE, MainActivity.MODE_FCL)
+                                    .putBoolean(KEY_FCL_EDIT_REQUESTED, true)
+                                    .putString(KEY_FCL_EDIT_TARGET, targetId)
+                                    .apply();
+                            finish();
+                        }
+                    } catch (Exception e) {
+                        Log.e(TAG, "add FCL button failed", e);
+                    }
+                })
+                .show();
+    }
+
+    private void promptAddController() {
+        final String srcId = manageTargetControllerId();
+        final FclController src = FclController.load(this, srcId);
+        if (src == null) return;
+
+        EditText input = fclSettingsInput();
+        input.setHint("控制器名称");
+        input.setText(src.name + " Copy");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+        box.addView(input);
+
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.fcl_new_controller)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    String newId = FclController.createCopy(this, src, input.getText().toString());
+                    if (newId != null) {
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                                .putString(manageTargetKey(), newId).apply();
+                        showFclPage();
+                    }
+                })
+                .show();
+    }
+
+    private boolean isBundledControllerId(String id) {
+        for (String b : BUNDLED_CONTROLLER_IDS) {
+            if (b.equals(id)) return true;
+        }
+        return false;
+    }
+
+    private void promptDeleteController() {
+        final String targetId = manageTargetControllerId();
+        final boolean restorePreset = isBundledControllerId(targetId);
+        File diskFile = new File(getFilesDir(), FclController.ASSET_DIR + "/" + targetId + ".json");
+        if (!diskFile.isFile()) {
+            Toast.makeText(this, "内置预设无法删除", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.fcl_delete_controller)
+                .setMessage(restorePreset
+                        ? "删除本地修改并恢复内置预设？"
+                        : "确认删除控制器 " + controllerDisplayName(targetId) + "？")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    FclController.deleteFromDisk(this, targetId);
+                    SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                    SharedPreferences.Editor ed = prefs.edit().remove("fcl_pos_" + targetId);
+                    if (!restorePreset) {
+                        if (targetId.equals(prefs.getString(KEY_FCL_CONTROLLER, MainActivity.DEFAULT_FCL_CONTROLLER))) {
+                            ed.putString(KEY_FCL_CONTROLLER, MainActivity.DEFAULT_FCL_CONTROLLER);
+                        }
+                        if (targetId.equals(prefs.getString(KEY_FCL_CONTROLLER_PORTRAIT, MainActivity.DEFAULT_FCL_CONTROLLER_PORTRAIT))) {
+                            ed.putString(KEY_FCL_CONTROLLER_PORTRAIT, MainActivity.DEFAULT_FCL_CONTROLLER_PORTRAIT);
+                        }
+                    }
+                    ed.apply();
+                    showFclPage();
+                })
+                .show();
+    }
+
+    private void resetManagedFclLayout() {
+        String targetId = manageTargetControllerId();
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .remove("fcl_pos_" + targetId).apply();
+        if (isBundledControllerId(targetId)) {
+            FclController.deleteFromDisk(this, targetId);
+            showFclPage();
+        }
+        Toast.makeText(this, R.string.fcl_reset_done, Toast.LENGTH_SHORT).show();
+    }
+
+    private void launchFclImport() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                new String[]{"application/json", "text/plain"});
+        try {
+            startActivityForResult(intent, REQ_IMPORT_FCL_CONTROLLER);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.toast_no_picker, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void launchFclExport() {
+        String targetId = manageTargetControllerId();
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/json");
+        intent.putExtra(Intent.EXTRA_TITLE, targetId + ".json");
+        try {
+            startActivityForResult(intent, REQ_EXPORT_FCL_CONTROLLER);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.toast_no_picker, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void importController(Uri uri) {
+        try {
+            String text = readTextFromUri(uri);
+            if (text == null) {
+                Toast.makeText(this, R.string.fcl_import_invalid, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            JSONObject obj = new JSONObject(text);
+            if (obj.optJSONArray("viewGroups") == null) {
+                Toast.makeText(this, R.string.fcl_import_invalid, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String id = obj.optString("id", "").trim();
+            if (id.isEmpty()) {
+                id = String.format(Locale.US, "%08x", new SecureRandom().nextInt(0x10000000));
+                obj.put("id", id);
+            }
+            id = id.replaceAll("[^a-zA-Z0-9_-]", "_");
+            obj.put("id", id);
+            FclController parsed = FclController.parse(obj);
+            if (!parsed.saveToFile(this)) {
+                Toast.makeText(this, R.string.fcl_import_invalid, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(manageTargetKey(), id).apply();
+            Toast.makeText(this, R.string.fcl_import_done, Toast.LENGTH_SHORT).show();
+            showFclPage();
+        } catch (Exception e) {
+            Log.e(TAG, "import controller failed", e);
+            Toast.makeText(this, R.string.fcl_import_invalid, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exportController(Uri uri) {
+        try {
+            byte[] bytes = readControllerBytes(manageTargetControllerId());
+            if (bytes == null) {
+                Toast.makeText(this, R.string.fcl_export_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new java.io.IOException("no output stream");
+                out.write(bytes);
+                out.flush();
+            }
+            Toast.makeText(this, R.string.fcl_export_done, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Log.e(TAG, "export controller failed", e);
+            Toast.makeText(this, R.string.fcl_export_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private byte[] readControllerBytes(String id) {
+        File local = new File(getFilesDir(), FclController.ASSET_DIR + "/" + id + ".json");
+        try (InputStream in = local.isFile()
+                ? new FileInputStream(local)
+                : getAssets().open(FclController.ASSET_DIR + "/" + id + ".json");
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } catch (Exception e) {
+            Log.e(TAG, "readControllerBytes failed for " + id, e);
+            return null;
+        }
+    }
+
+    private LinearLayout fclCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(fclRounded(FCL_CARD, FCL_BORDER, 14));
+        return card;
+    }
+
+    private void addFclCard(LinearLayout parent, LinearLayout card) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(14);
+        parent.addView(card, lp);
+    }
+
+    private TextView fclCardTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(15);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setTextColor(FCL_TEXT);
+        return tv;
+    }
+
+    private TextView fclCardHint(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12);
+        tv.setTextColor(FCL_MUTED);
+        tv.setPadding(0, dp(4), 0, dp(10));
+        return tv;
+    }
+
+    private void addFclDivider(LinearLayout parent) {
+        View v = new View(this);
+        v.setBackgroundColor(FCL_BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        lp.topMargin = dp(10);
+        lp.bottomMargin = dp(10);
+        parent.addView(v, lp);
+    }
+
+    private LinearLayout fclSwitchRow(String title, String hint, Switch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(4), 0, dp(4));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextSize(14);
+        t.setTextColor(FCL_TEXT);
+        texts.addView(t);
+
+        if (hint != null && !hint.isEmpty()) {
+            TextView h = new TextView(this);
+            h.setText(hint);
+            h.setTextSize(12);
+            h.setTextColor(FCL_MUTED);
+            h.setPadding(0, dp(2), dp(8), 0);
+            texts.addView(h);
+        }
+
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(sw);
+        row.setOnClickListener(v -> {
+            if (sw.isEnabled()) sw.toggle();
+        });
+        return row;
+    }
+
+    private Button fclSegmentButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setMinHeight(0);
+        b.setMinimumHeight(dp(36));
+        b.setPadding(dp(12), dp(6), dp(12), dp(6));
+        return b;
+    }
+
+    private void setFclSegmentSelected(Button b, boolean selected) {
+        b.setTextColor(selected ? Color.WHITE : FCL_TEXT);
+        b.setBackground(selected
+                ? fclRounded(FCL_ACCENT, FCL_ACCENT, 10)
+                : fclRounded(Color.WHITE, FCL_BORDER, 10));
+    }
+
+    private Button fclActionButton(String text, boolean primary) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setMinHeight(0);
+        b.setMinimumHeight(dp(40));
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
+        b.setTextColor(primary ? Color.WHITE : FCL_TEXT);
+        Drawable bg = fclRipple(
+                primary ? FCL_ACCENT : Color.WHITE,
+                primary ? 0x33FFFFFF : FCL_ACCENT_SOFT,
+                primary ? 0 : FCL_BORDER, 10);
+        b.setBackground(bg);
+        return b;
+    }
+
+    private EditText fclSettingsInput() {
+        EditText et = new EditText(this);
+        et.setTextSize(14);
+        et.setTextColor(FCL_TEXT);
+        et.setHintTextColor(FCL_MUTED);
+        et.setSingleLine(true);
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        et.setBackground(fclRounded(Color.WHITE, FCL_BORDER, 10));
+        return et;
+    }
+
+    private Spinner fclSettingsSpinner(List<String> items) {
+        Spinner sp = new Spinner(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, items);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(adapter);
+        sp.setBackground(fclRounded(Color.WHITE, FCL_BORDER, 10));
+        sp.setPadding(dp(8), dp(6), dp(8), dp(6));
+        return sp;
+    }
+
+    private GradientDrawable fclRounded(int fillColor, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fillColor);
+        if (strokeColor != 0) d.setStroke(Math.max(1, dp(1)), strokeColor);
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private Drawable fclRipple(int fillColor, int rippleColor, int strokeColor, int radiusDp) {
+        return new RippleDrawable(
+                ColorStateList.valueOf(rippleColor),
+                fclRounded(fillColor, strokeColor, radiusDp),
+                null);
     }
 
     private String readTextFromUri(Uri uri) {

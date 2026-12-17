@@ -446,4 +446,29 @@
     <string name="projection_in_use">另一個桌面正在投屏。</string>
     <string name="projection_stop">停止投屏</string>
     <string name="projection_notification">Linux 桌面正在 %1$s 上顯示</string>
+
+    <!-- FCL 控制器 -->
+    <string name="section_fcl_controller">FCL 控制器</string>
+    <string name="cat_fcl_subtitle">FoldCraftLauncher 覆蓋層控制項、佈局編輯與 JSON 匯入匯出</string>
+    <string name="fcl_enable_switch">啟用 FCL 覆蓋層</string>
+    <string name="fcl_enable_hint">啟用後，FCL 控制器會替代內建 HUD 控制項覆蓋層。</string>
+    <string name="fcl_always_switch">始終鎖定覆蓋層在前景</string>
+    <string name="fcl_always_hint">開啟後 FCL 覆蓋層保持顯示，返回鍵無法隱藏；關閉後由返回鍵顯示/隱藏。</string>
+    <string name="fcl_controller_label">控制器</string>
+    <string name="fcl_controller_hint">以覆蓋層顯示 FoldCraftLauncher 的控制器佈局（來自 FCL-Controllers 專案），按鈕與搖桿會轉換成桌面的按鍵/滑鼠輸入。</string>
+    <string name="fcl_landscape_tab">橫屏</string>
+    <string name="fcl_portrait_tab">豎屏</string>
+    <string name="fcl_edit_layout">編輯佈局</string>
+    <string name="fcl_add_button">新增按鈕</string>
+    <string name="fcl_more_actions">更多操作</string>
+    <string name="fcl_new_controller">複製新建控制器</string>
+    <string name="fcl_delete_controller">刪除控制器</string>
+    <string name="fcl_import">匯入</string>
+    <string name="fcl_import_done">控制器已匯入</string>
+    <string name="fcl_import_invalid">無效的 FCL 控制器檔案</string>
+    <string name="fcl_export">匯出</string>
+    <string name="fcl_export_done">控制器已匯出</string>
+    <string name="fcl_export_failed">匯出失敗</string>
+    <string name="fcl_reset_layout">重置佈局位置</string>
+    <string name="fcl_reset_done">佈局位置已重置</string>
 </resources>

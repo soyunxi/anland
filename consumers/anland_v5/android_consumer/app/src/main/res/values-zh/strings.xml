@@ -457,4 +457,29 @@
     <string name="projection_extend_stop">停止扩展</string>
     <string name="projection_extend_failed">无法将 KWin 桌面扩展到所选显示器。</string>
     <string name="projection_open_desktop">进入 Anland 桌面</string>
+
+    <!-- FCL 控制器 -->
+    <string name="section_fcl_controller">FCL 控制器</string>
+    <string name="cat_fcl_subtitle">FoldCraftLauncher 覆盖层控件、布局编辑与 JSON 导入导出</string>
+    <string name="fcl_enable_switch">启用 FCL 覆盖层</string>
+    <string name="fcl_enable_hint">启用后，FCL 控制器会替代内置 HUD 控件覆盖层。</string>
+    <string name="fcl_always_switch">始终锁定覆盖层在前台</string>
+    <string name="fcl_always_hint">开启后 FCL 覆盖层保持显示，返回键无法隐藏；关闭后由返回键显示/隐藏。</string>
+    <string name="fcl_controller_label">控制器</string>
+    <string name="fcl_controller_hint">以覆盖层显示 FoldCraftLauncher 的控制器布局（来自 FCL-Controllers 项目），按钮与摇杆会转换成桌面的按键/鼠标输入。</string>
+    <string name="fcl_landscape_tab">横屏</string>
+    <string name="fcl_portrait_tab">竖屏</string>
+    <string name="fcl_edit_layout">编辑布局</string>
+    <string name="fcl_add_button">添加按钮</string>
+    <string name="fcl_more_actions">更多操作</string>
+    <string name="fcl_new_controller">复制新建控制器</string>
+    <string name="fcl_delete_controller">删除控制器</string>
+    <string name="fcl_import">导入</string>
+    <string name="fcl_import_done">控制器已导入</string>
+    <string name="fcl_import_invalid">无效的 FCL 控制器文件</string>
+    <string name="fcl_export">导出</string>
+    <string name="fcl_export_done">控制器已导出</string>
+    <string name="fcl_export_failed">导出失败</string>
+    <string name="fcl_reset_layout">重置布局位置</string>
+    <string name="fcl_reset_done">布局位置已重置</string>
 </resources>
