@@ -92,8 +92,10 @@ public final class ImeLiftPolicyTest {
 
         assertEquals(portraitLayoutX, MainActivity.ImeLiftPolicy.unmap(
                 displayedPortraitX, portraitPivotX, scale), EPSILON);
+        // Fixed case: 1600 scaled by 2/3 around 1200 is 1466.666748; unmap gives 1600.000122,
+        // exactly +1 ulp. The portrait and Y fixed points are exact.
         assertEquals(landscapeLayoutX, MainActivity.ImeLiftPolicy.unmap(
-                displayedLandscapeX, landscapePivotX, scale), EPSILON);
+                displayedLandscapeX, landscapePivotX, scale), Math.ulp(landscapeLayoutX));
         assertEquals(layoutY, MainActivity.ImeLiftPolicy.unmap(displayedY, 0f, scale), EPSILON);
     }
 
