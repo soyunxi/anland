@@ -78,6 +78,11 @@ public class MainActivity extends Activity
     private long lastReconnectTimeMs;
     private int connectedW;
     private int connectedH;
+    // Local SurfaceView lifecycle (bumped on create/destroy); 0 = native not on it.
+    private int localSurfaceEpoch;
+    private int connectedSurfaceEpoch;
+    private int viewFormat;
+    private int connectedFormat;
     static final String KEY_BOUND_KEYCODE = "bound_keycode";
     static final String KEY_BOUND_SCANCODE = "bound_scancode";
     static final String KEY_BOUND_CHORD = "bound_chord";
@@ -832,6 +837,7 @@ public class MainActivity extends Activity
         resetTabletIdentitySession();
         connectedW = 0;
         connectedH = 0;
+        connectedSurfaceEpoch = 0;
     }
 
     private void scheduleReconnect() {
@@ -855,9 +861,12 @@ public class MainActivity extends Activity
         if (displayFailed || projectionRequested() || !surfaceReady
                 || mNative == null || surface == null || !surface.isValid())
             return;
-        long now = android.os.SystemClock.uptimeMillis();
-        if (viewWidth == connectedW && viewHeight == connectedH
-                && (extendedDesktopSurface != null || now - lastReconnectTimeMs < RECONNECT_COOLDOWN_MS))
+        boolean extended = extendedDesktopSurface != null;
+        if (!SurfaceChangePolicy.shouldReconnect(extended,
+                connectedSurfaceEpoch, extended ? 0 : localSurfaceEpoch,
+                connectedW, connectedH, connectedFormat, viewWidth, viewHeight, viewFormat,
+                mNative.activeTransportEpoch() != 0,
+                SystemClock.uptimeMillis() - lastReconnectTimeMs < RECONNECT_COOLDOWN_MS))
             return;
         if (hdrEnabled && !supportsHdr10()) {
             onDisplayError(1);
@@ -897,6 +906,9 @@ public class MainActivity extends Activity
         mNative.start(surface, clipboard, this, bufferTurns, surface == extendedDesktopSurface);
         connectedW = width;
         connectedH = height;
+        connectedSurfaceEpoch = extendedDesktopSurface == null && !projecting()
+                && surface == surfaceView.getHolder().getSurface() ? localSurfaceEpoch : 0;
+        connectedFormat = viewFormat;
         lastReconnectTimeMs = SystemClock.uptimeMillis();
         if (mResumed)
             applyMicState();
@@ -1870,6 +1882,30 @@ public class MainActivity extends Activity
     // Pure static FCL/Back policy helpers live in a static nested class so JVM
     // unit tests can exercise them without triggering MainActivity.<clinit>()'s
     // System.loadLibrary("anland_consumer").
+    static final class SurfaceChangePolicy {
+        /**
+         * Single reconnect decision, evaluated when the (possibly debounced) task
+         * runs. Skips only a redundant local-surface reconnect: same live surface
+         * lifecycle, size and format that native is already connected to. A size
+         * change, new surface (epoch), format change, or a dead transport still
+         * reconnects; a dead transport is rate-limited by the cooldown. Extended
+         * desktop keeps its same-size skip (and always reconnects otherwise).
+         */
+        static boolean shouldReconnect(boolean extended,
+                int connectedEpoch, int currentEpoch, int connectedW, int connectedH,
+                int connectedFormat, int width, int height, int format,
+                boolean transportLive, boolean withinCooldown) {
+            boolean sameSize = connectedW > 0 && connectedH > 0
+                    && connectedW == width && connectedH == height;
+            if (extended)
+                return !sameSize;
+            if (!sameSize || currentEpoch == 0 || connectedEpoch != currentEpoch
+                    || connectedFormat != format)
+                return true;
+            return !transportLive && !withinCooldown;
+        }
+    }
+
     static final class FclPolicy {
         static final int BACK_ACTION_NONE = 0;
         static final int BACK_ACTION_EXIT_FCL_EDIT = 1;
@@ -2888,6 +2924,7 @@ public class MainActivity extends Activity
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        localSurfaceEpoch++;
     }
 
     @Override
@@ -2896,11 +2933,13 @@ public class MainActivity extends Activity
         lifecycleHandler.removeCallbacks(delayedSurfaceStop);
         viewWidth = width;
         viewHeight = height;
+        viewFormat = format;
         if (!projectionRequested() && width > 0 && height > 0)
             mNative.setScreenSize(width, height);
         updateDisplayRotation();
         ensurePointerPosition();
         surfaceReady = true;
+        // Always supersede a queued reconnect; reconnectNow drops it if redundant.
         scheduleReconnect();
         scheduleAutomaticImmersiveEntry();
 
@@ -2915,6 +2954,7 @@ public class MainActivity extends Activity
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i(TAG, "surfaceDestroyed: delaying immersive teardown");
+        localSurfaceEpoch++;
         surfaceReady = false;
         if (mResumed && immersive != null) {
             lifecycleHandler.removeCallbacks(delayedSurfaceStop);
