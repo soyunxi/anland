@@ -237,6 +237,11 @@ public class MainActivity extends Activity
     private boolean mFclBackWildcard = false;
     private int mFclBackDeviceId = 0;
     private long mFclBackDownTime = 0L;
+    // True only when this Back DOWN opened the FCL edit-exit dialog, whose window
+    // takes focus before the matching UP. Any other tracked Back (HUD exit, overlay
+    // toggle, OEM onBackPressed) must not outlive a focus loss.
+    private boolean mFclBackOpenedDialog = false;
+    private long mFclBackTrackedAtMs = 0L;
     // Pointer ids of the grabbed evdev stream that belong to the HUD or the
     // floating keyboard rather than to the desktop.
     private final java.util.HashSet<Integer> grabbedOverlayPointers = new java.util.HashSet<>();
@@ -455,6 +460,15 @@ public class MainActivity extends Activity
             if (hasFocus)
                 mRoot.post(this::syncPointerCapture);
             else {
+                // Opening the FCL edit-exit dialog on Back DOWN immediately shifts window
+                // focus before ACTION_UP, so that one case keeps its pending UP (bounded
+                // by a grace window). Every other pending Back UP is dropped here, since
+                // a lost UP would otherwise stay pending indefinitely.
+                if (FclPolicy.shouldClearFclBackTrackingOnFocusLoss(
+                        mFclBackUpPending, mFclBackOpenedDialog,
+                        mFclBackTrackedAtMs, SystemClock.uptimeMillis())) {
+                    clearFclBackTracking();
+                }
                 clearPointerCaptureBackTracking();
                 releasePointerCapture(false);
             }
@@ -1847,29 +1861,106 @@ public class MainActivity extends Activity
                 && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
     }
 
-    static final int BACK_ACTION_NONE = 0;
-    static final int BACK_ACTION_EXIT_FCL_EDIT = 1;
-    static final int BACK_ACTION_EXIT_HUD_EDIT = 2;
-    static final int BACK_ACTION_RELEASE_POINTER_CAPTURE = 3;
-    static final int BACK_ACTION_TOGGLE_FCL_OVERLAY = 4;
+    // Pure static FCL/Back policy helpers live in a static nested class so JVM
+    // unit tests can exercise them without triggering MainActivity.<clinit>()'s
+    // System.loadLibrary("anland_consumer").
+    static final class FclPolicy {
+        static final int BACK_ACTION_NONE = 0;
+        static final int BACK_ACTION_EXIT_FCL_EDIT = 1;
+        static final int BACK_ACTION_EXIT_HUD_EDIT = 2;
+        static final int BACK_ACTION_RELEASE_POINTER_CAPTURE = 3;
+        static final int BACK_ACTION_TOGGLE_FCL_OVERLAY = 4;
 
-    static int resolveBackAction(boolean fclEditMode,
-                                 boolean hudEditMode,
-                                 boolean hasPointerCapture,
-                                 boolean canToggleFclOverlay) {
-        if (fclEditMode) {
-            return BACK_ACTION_EXIT_FCL_EDIT;
+        static int resolveBackAction(boolean fclEditMode,
+                                     boolean hudEditMode,
+                                     boolean hasPointerCapture,
+                                     boolean canToggleFclOverlay) {
+            if (fclEditMode) {
+                return BACK_ACTION_EXIT_FCL_EDIT;
+            }
+            if (hudEditMode) {
+                return BACK_ACTION_EXIT_HUD_EDIT;
+            }
+            if (hasPointerCapture) {
+                return BACK_ACTION_RELEASE_POINTER_CAPTURE;
+            }
+            if (canToggleFclOverlay) {
+                return BACK_ACTION_TOGGLE_FCL_OVERLAY;
+            }
+            return BACK_ACTION_NONE;
         }
-        if (hudEditMode) {
-            return BACK_ACTION_EXIT_HUD_EDIT;
+
+        static boolean shouldReloadFclController(boolean forceReload, boolean reloadPending,
+                                                 String currentControllerId, String targetControllerId) {
+            return forceReload || reloadPending
+                    || currentControllerId == null
+                    || !currentControllerId.equals(targetControllerId);
         }
-        if (hasPointerCapture) {
-            return BACK_ACTION_RELEASE_POINTER_CAPTURE;
+
+        static boolean shouldDeferFclReload(boolean forceReload, boolean editMode,
+                                            boolean immersiveActive, boolean dimLocked) {
+            return forceReload && (editMode || immersiveActive || dimLocked);
         }
-        if (canToggleFclOverlay) {
-            return BACK_ACTION_TOGGLE_FCL_OVERLAY;
+
+        // FCL edit-session lifecycle: plain/split-screen pause and resume keep unsaved edit
+        // state (edit mode, pendingPositions, editor dialogs, edit target); only an explicit
+        // exit (save/discard/hide) or Activity destruction clears it.
+        static final int FCL_LIFECYCLE_PAUSE = 0;
+        static final int FCL_LIFECYCLE_MULTI_WINDOW_PAUSE = 1;
+        static final int FCL_LIFECYCLE_RESUME = 2;
+        static final int FCL_LIFECYCLE_EXPLICIT_EXIT = 3;
+        static final int FCL_LIFECYCLE_DESTROY = 4;
+
+        static boolean shouldClearFclEditSessionOnLifecycle(int event) {
+            return event == FCL_LIFECYCLE_EXPLICIT_EXIT || event == FCL_LIFECYCLE_DESTROY;
         }
-        return BACK_ACTION_NONE;
+
+        /** Live pointers, held keys and in-flight edit drags never outlive the foreground. */
+        static boolean shouldReleaseFclLiveInputOnLifecycle(int event) {
+            return event != FCL_LIFECYCLE_RESUME;
+        }
+
+        static boolean shouldPreserveFclEditSession(boolean editRequested, boolean currentlyEditing) {
+            return !editRequested && currentlyEditing;
+        }
+
+        static boolean shouldConsumeFclEditRequest(boolean editRequested, boolean fclBottomMode,
+                                                   boolean immersiveActive, boolean dimLocked) {
+            return editRequested && (!fclBottomMode || (!immersiveActive && !dimLocked));
+        }
+
+        static boolean shouldShowFclOverlay(boolean fclBottomMode, boolean immersiveActive,
+                                            boolean dimLocked, boolean hasController,
+                                            boolean hiddenByBack, boolean alwaysForeground) {
+            if (!fclBottomMode || immersiveActive || dimLocked || !hasController) {
+                return false;
+            }
+            return alwaysForeground || !hiddenByBack;
+        }
+
+        /** Max time a dialog-opening Back may keep its UP pending across focus loss. */
+        static final long FCL_BACK_DIALOG_FOCUS_GRACE_MS = 1500L;
+
+        static boolean shouldClearFclBackTrackingOnFocusLoss(boolean pending,
+                                                             boolean openedDialog,
+                                                             long trackedAtMs,
+                                                             long nowMs) {
+            if (!pending) {
+                return false;
+            }
+            if (!openedDialog) {
+                return true;
+            }
+            long age = nowMs - trackedAtMs;
+            return age < 0L || age > FCL_BACK_DIALOG_FOCUS_GRACE_MS;
+        }
+
+        static boolean matchesTrackedBackEvent(boolean pending, boolean wildcard,
+                                               int trackedDeviceId, long trackedDownTime,
+                                               int eventDeviceId, long eventDownTime) {
+            return pending && (wildcard
+                    || (trackedDeviceId == eventDeviceId && trackedDownTime == eventDownTime));
+        }
     }
 
     private boolean canToggleFclOverlayOnBack() {
@@ -1878,27 +1969,33 @@ public class MainActivity extends Activity
     }
 
     private boolean dispatchLocalBackAction(KeyEvent event) {
-        int action = resolveBackAction(
+        int action = FclPolicy.resolveBackAction(
                 fclControllerView != null && fclControllerView.isEditMode(),
                 mHudOverlay != null && mHudOverlay.isEditMode(),
                 mRoot != null && mRoot.hasPointerCapture(),
                 canToggleFclOverlayOnBack());
         switch (action) {
-            case BACK_ACTION_EXIT_FCL_EDIT:
-                trackFclBack(event);
-                fclControllerView.promptExitEditMode();
+            case FclPolicy.BACK_ACTION_EXIT_FCL_EDIT:
+                // Mark as dialog-opening before the dialog can steal focus, then
+                // downgrade if no dialog actually showed (focus never moves then).
+                trackFclBack(event, true);
+                // Only a dialog opened by this very Back may extend the focus-loss grace;
+                // an already-open (other) dialog or a failed show must not.
+                if (!fclControllerView.promptExitEditMode(event, this::clearFclBackTracking)) {
+                    mFclBackOpenedDialog = false;
+                }
                 return true;
-            case BACK_ACTION_EXIT_HUD_EDIT:
-                trackFclBack(event);
+            case FclPolicy.BACK_ACTION_EXIT_HUD_EDIT:
+                trackFclBack(event, false);
                 mHudOverlay.requestExit();
                 return true;
-            case BACK_ACTION_RELEASE_POINTER_CAPTURE:
+            case FclPolicy.BACK_ACTION_RELEASE_POINTER_CAPTURE:
                 releasePointerCapture(true);
                 trackPointerCaptureBack(event);
                 showPointerCaptureReleasedToast();
                 return true;
-            case BACK_ACTION_TOGGLE_FCL_OVERLAY:
-                trackFclBack(event);
+            case FclPolicy.BACK_ACTION_TOGGLE_FCL_OVERLAY:
+                trackFclBack(event, false);
                 toggleFclControllerOverlay();
                 return true;
             default:
@@ -2614,9 +2711,12 @@ public class MainActivity extends Activity
         // Before the pipeline stops: a key this window forwarded and never saw
         // released has to be lifted, or the desktop holds it until the user
         // presses that key again.
-        if (fclControllerView != null) {
-            fclControllerView.releaseAll();
-        }
+        // Release live pointers/keys/edit drags on pause while keeping edit mode,
+        // pendingPositions, mFclEditTarget and editor dialogs (also in split-screen)
+        // until an explicit exit or Activity teardown.
+        applyFclLifecycle(isInMultiWindowMode()
+                ? FclPolicy.FCL_LIFECYCLE_MULTI_WINDOW_PAUSE
+                : FclPolicy.FCL_LIFECYCLE_PAUSE);
         clearFclBackTracking();
         releaseAllForwardedKeys();
         releaseScreenTouches();
@@ -2663,12 +2763,7 @@ public class MainActivity extends Activity
         // Before the pipeline stops: a key this window forwarded and never saw
         // released has to be lifted, or the desktop holds it until the user
         // presses that key again.
-        if (fclControllerView != null) {
-            mFclEditTarget = null;
-            fclControllerView.dismissEditorDialogs();
-            fclControllerView.setEditMode(false);
-            fclControllerView.releaseAll();
-        }
+        applyFclLifecycle(FclPolicy.FCL_LIFECYCLE_DESTROY);
         clearFclBackTracking();
         clearPointerCaptureBackTracking();
         releaseAllForwardedKeys();
@@ -2952,36 +3047,6 @@ public class MainActivity extends Activity
         fclControllerView.setController(ctrl);
     }
 
-    static boolean shouldReloadFclController(boolean forceReload, boolean reloadPending,
-                                             String currentControllerId, String targetControllerId) {
-        return forceReload || reloadPending
-                || currentControllerId == null
-                || !currentControllerId.equals(targetControllerId);
-    }
-
-    static boolean shouldDeferFclReload(boolean forceReload, boolean editMode,
-                                        boolean immersiveActive, boolean dimLocked) {
-        return forceReload && (editMode || immersiveActive || dimLocked);
-    }
-
-    static boolean shouldPreserveFclEditSession(boolean editRequested, boolean currentlyEditing) {
-        return !editRequested && currentlyEditing;
-    }
-
-    static boolean shouldConsumeFclEditRequest(boolean editRequested, boolean fclBottomMode,
-                                               boolean immersiveActive, boolean dimLocked) {
-        return editRequested && (!fclBottomMode || (!immersiveActive && !dimLocked));
-    }
-
-    static boolean shouldShowFclOverlay(boolean fclBottomMode, boolean immersiveActive,
-                                        boolean dimLocked, boolean hasController,
-                                        boolean hiddenByBack, boolean alwaysForeground) {
-        if (!fclBottomMode || immersiveActive || dimLocked || !hasController) {
-            return false;
-        }
-        return alwaysForeground || !hiddenByBack;
-    }
-
     private void applyFclPrefs(boolean forceReload) {
         applyFclPrefs(forceReload, projectionDimLocked());
     }
@@ -2995,7 +3060,7 @@ public class MainActivity extends Activity
         boolean fclMode = isFclBottomMode();
         boolean editRequested = prefs.getBoolean(KEY_FCL_EDIT_REQUESTED, false);
         String editTarget = prefs.getString(KEY_FCL_EDIT_TARGET, null);
-        if (shouldConsumeFclEditRequest(editRequested, fclMode, immersiveActive, dimLocked)) {
+        if (FclPolicy.shouldConsumeFclEditRequest(editRequested, fclMode, immersiveActive, dimLocked)) {
             prefs.edit()
                     .putBoolean(KEY_FCL_EDIT_REQUESTED, false)
                     .remove(KEY_FCL_EDIT_TARGET)
@@ -3008,7 +3073,7 @@ public class MainActivity extends Activity
             return;
         }
         if (immersiveActive || dimLocked) {
-            if (shouldDeferFclReload(forceReload, false, immersiveActive, dimLocked)) {
+            if (FclPolicy.shouldDeferFclReload(forceReload, false, immersiveActive, dimLocked)) {
                 mFclReloadPending = true;
             }
             hideFclController();
@@ -3033,8 +3098,8 @@ public class MainActivity extends Activity
             return;
         }
 
-        if (shouldPreserveFclEditSession(false, fclControllerView.isEditMode())) {
-            if (shouldDeferFclReload(forceReload, true, false, false)) {
+        if (FclPolicy.shouldPreserveFclEditSession(false, fclControllerView.isEditMode())) {
+            if (FclPolicy.shouldDeferFclReload(forceReload, true, false, false)) {
                 mFclReloadPending = true;
             }
             FclController current = fclControllerView.getController();
@@ -3057,7 +3122,7 @@ public class MainActivity extends Activity
         mFclEditTarget = null;
         String targetId = fclControllerId();
         FclController current = fclControllerView.getController();
-        boolean reload = shouldReloadFclController(
+        boolean reload = FclPolicy.shouldReloadFclController(
                 forceReload, mFclReloadPending, current != null ? current.id : null, targetId);
         mFclReloadPending = false;
         if (reload) {
@@ -3072,7 +3137,7 @@ public class MainActivity extends Activity
         if (always) {
             mFclHiddenByBack = false;
         }
-        if (shouldShowFclOverlay(fclMode, immersiveActive, dimLocked,
+        if (FclPolicy.shouldShowFclOverlay(fclMode, immersiveActive, dimLocked,
                 fclControllerView.hasController(), mFclHiddenByBack, always)) {
             showFclOverlay();
         } else {
@@ -3090,12 +3155,21 @@ public class MainActivity extends Activity
         }
     }
 
+    private void applyFclLifecycle(int event) {
+        if (fclControllerView == null) return;
+        if (FclPolicy.shouldClearFclEditSessionOnLifecycle(event)) {
+            mFclEditTarget = null;
+            fclControllerView.dismissEditorDialogs();
+            fclControllerView.setEditMode(false);
+        }
+        if (FclPolicy.shouldReleaseFclLiveInputOnLifecycle(event)) {
+            fclControllerView.releaseAll();
+        }
+    }
+
     private void hideFclController() {
         if (fclControllerView == null) return;
-        mFclEditTarget = null;
-        fclControllerView.dismissEditorDialogs();
-        fclControllerView.setEditMode(false);
-        fclControllerView.releaseAll();
+        applyFclLifecycle(FclPolicy.FCL_LIFECYCLE_EXPLICIT_EXIT);
         if (fclControllerView.getVisibility() != View.GONE) {
             fclControllerView.setVisibility(View.GONE);
         }
@@ -3106,10 +3180,14 @@ public class MainActivity extends Activity
         mFclBackWildcard = false;
         mFclBackDeviceId = 0;
         mFclBackDownTime = 0L;
+        mFclBackOpenedDialog = false;
+        mFclBackTrackedAtMs = 0L;
     }
 
-    private void trackFclBack(KeyEvent event) {
+    private void trackFclBack(KeyEvent event, boolean openedDialog) {
         mFclBackUpPending = true;
+        mFclBackOpenedDialog = openedDialog;
+        mFclBackTrackedAtMs = SystemClock.uptimeMillis();
         mFclBackWildcard = event == null;
         if (event != null) {
             mFclBackDeviceId = event.getDeviceId();
@@ -3118,10 +3196,9 @@ public class MainActivity extends Activity
     }
 
     private boolean matchesTrackedFclBack(KeyEvent event) {
-        return mFclBackUpPending
-                && (mFclBackWildcard
-                    || (mFclBackDeviceId == event.getDeviceId()
-                        && mFclBackDownTime == event.getDownTime()));
+        return event != null && FclPolicy.matchesTrackedBackEvent(
+                mFclBackUpPending, mFclBackWildcard, mFclBackDeviceId, mFclBackDownTime,
+                event.getDeviceId(), event.getDownTime());
     }
 
     private void toggleFclControllerOverlay() {

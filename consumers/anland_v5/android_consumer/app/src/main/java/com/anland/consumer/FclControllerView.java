@@ -24,6 +24,7 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -234,6 +235,7 @@ public class FclControllerView extends FrameLayout {
             return;
         }
         this.editMode = edit;
+        editDragPins.clear();
         if (edit) {
             releaseAll();
         } else {
@@ -243,6 +245,99 @@ public class FclControllerView extends FrameLayout {
         for (int i = 0; i < getChildCount(); i++) {
             getChildAt(i).invalidate();
         }
+    }
+
+    /** Controls currently being dragged in edit mode (one per finger); pinned against relayout. */
+    private final EditDragPins<View> editDragPins = new EditDragPins<>();
+
+    /**
+     * Android-free set of controls whose edit drag is in progress. Each finger pins its own
+     * control until that control's own UP/CANCEL, so ending one drag never unpins another.
+     */
+    static final class EditDragPins<T> {
+        private final java.util.Set<T> pinned =
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<T, Boolean>());
+
+        void begin(T control) {
+            if (control != null) pinned.add(control);
+        }
+
+        /** @return true when the control was actually pinned. */
+        boolean end(T control) {
+            return pinned.remove(control);
+        }
+
+        boolean isPinned(T control) {
+            return pinned.contains(control);
+        }
+
+        /** @return true when at least one drag was in progress. */
+        boolean clear() {
+            boolean had = !pinned.isEmpty();
+            pinned.clear();
+            return had;
+        }
+
+        int size() {
+            return pinned.size();
+        }
+    }
+
+    /** Pixel offset -> 0..1000 position units (same space as saved/pending positions). */
+    static int pendingPercentFor(float px, int parentDim, int childDim) {
+        return parentDim > childDim ? Math.round(px * 1000f / (parentDim - childDim)) : 0;
+    }
+
+    /** 0..1000 position units -> layout pixel offset; the exact inverse used by onLayout. */
+    static int layoutPxFor(int pos, int parentDim, int childDim) {
+        return pos <= 0 ? 0 : (int) (Math.max(0, parentDim - childDim) * (pos / 1000f));
+    }
+
+    /**
+     * Layout origin for a child. A control that is mid-drag keeps its current origin: its
+     * pending position is quantized to 1/1000 and floored on layout, so re-deriving the
+     * origin from it during a relayout would nudge the control back by up to a few pixels
+     * each time, making the drag jump or drift behind the finger.
+     */
+    static int[] resolveLayoutOrigin(boolean pinnedByDrag, int curLeft, int curTop,
+                                     int computedX, int computedY) {
+        return pinnedByDrag ? new int[]{curLeft, curTop} : new int[]{computedX, computedY};
+    }
+
+    /**
+     * Net drag displacement test against touchSlop. Callers pass the pointer's total
+     * displacement from its DOWN point in a coordinate space that does not move with the
+     * dragged view (raw/screen coordinates). Control-local deltas must not be accumulated:
+     * when the drag is clamped at a parent edge the view stops following the finger, so
+     * each MOVE would add the same local offset again and tiny edge jitter would pass as a drag.
+     */
+    static boolean exceedsEditDragSlop(float totalDx, float totalDy, float touchSlop) {
+        return Math.abs(totalDx) > touchSlop || Math.abs(totalDy) > touchSlop;
+    }
+
+    /** Scaled touch slop used by the edit drag of every control. */
+    private float editDragSlop() {
+        return ViewConfiguration.get(getContext()).getScaledTouchSlop();
+    }
+
+    private void beginEditDrag(View child) {
+        editDragPins.begin(child);
+    }
+
+    /**
+     * Ends an edit drag. The committed (quantized) position is applied by one explicit
+     * relayout so later layouts are no-ops instead of causing a late jump.
+     */
+    private void endEditDrag(View child) {
+        if (editDragPins.end(child)) {
+            requestLayout();
+        }
+    }
+
+    private void commitDragPosition(String id, View child, float x, float y) {
+        setPendingPosition(id,
+                pendingPercentFor(x, getWidth(), child.getWidth()),
+                pendingPercentFor(y, getHeight(), child.getHeight()));
     }
 
     public void setPendingPosition(String controlId, int xPos, int yPos) {
@@ -330,6 +425,10 @@ public class FclControllerView extends FrameLayout {
 
     private void cancelAllControlsAndSurface(MotionEvent cancelEv) {
         controlPointers.clear();
+        // Their UP/CANCEL will never arrive once everything is force-released.
+        if (editDragPins.clear()) {
+            requestLayout();
+        }
         cancelSurfacePointers(cancelEv, false);
         for (View v : controls) {
             if (v instanceof FclButtonView) {
@@ -337,6 +436,118 @@ public class FclControllerView extends FrameLayout {
             } else if (v instanceof FclDirectionView) {
                 ((FclDirectionView) v).releaseAll();
             }
+        }
+    }
+
+    static <T> List<T> drainTrackedControlsForCancel(Map<T, Integer> trackedControlPointers) {
+        if (trackedControlPointers == null || trackedControlPointers.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<T> tracked = new ArrayList<>(trackedControlPointers.keySet());
+        trackedControlPointers.clear();
+        return tracked;
+    }
+
+    static boolean shouldPreserveAutoKeepOnPointerCancel(boolean forceRelease, boolean autoKeep) {
+        return !forceRelease && autoKeep;
+    }
+
+    /**
+     * Android-free per-button event state (autoKeep latch / held key / autoClick) so the real
+     * transitions behind FclButtonView.trigger/releaseEvent can be unit tested.
+     * A pointer cancel (force=false) keeps an autoKeep latch by design: the latch is
+     * user-visible (button stays pressed) and the next tap toggles it off, while every
+     * teardown path (releaseAll, rebuild, hide, focus loss, detach) uses force=true.
+     */
+    static final class FclEventSlots {
+        interface Output {
+            void keyDown(FclController.Event ev);
+
+            void keyUp(FclController.Event ev);
+
+            void startAutoClick(FclController.Event ev);
+
+            void stopAutoClick();
+        }
+
+        final boolean[] keepActive = new boolean[4];
+        final boolean[] heldActive = new boolean[4];
+        private final Output out;
+
+        FclEventSlots(Output out) {
+            this.out = out;
+        }
+
+        boolean anyKeepActive() {
+            return keepActive[0] || keepActive[1] || keepActive[2] || keepActive[3];
+        }
+
+        void trigger(FclController.Event ev, boolean tap, int slot) {
+            if (ev.autoKeep) {
+                if (keepActive[slot]) {
+                    keepActive[slot] = false;
+                    if (ev.autoClick) {
+                        out.stopAutoClick();
+                    } else {
+                        out.keyUp(ev);
+                    }
+                } else {
+                    keepActive[slot] = true;
+                    if (ev.autoClick) {
+                        out.startAutoClick(ev);
+                    } else {
+                        out.keyDown(ev);
+                    }
+                }
+            } else if (ev.autoClick) {
+                heldActive[slot] = true;
+                out.startAutoClick(ev);
+            } else if (tap) {
+                out.keyDown(ev);
+                out.keyUp(ev);
+            } else {
+                heldActive[slot] = true;
+                out.keyDown(ev);
+            }
+        }
+
+        void release(FclController.Event ev, boolean force, int slot) {
+            if (ev == null) return;
+            if (!shouldPreserveAutoKeepOnPointerCancel(force, ev.autoKeep)) {
+                if (ev.autoClick && (heldActive[slot] || keepActive[slot])) {
+                    out.stopAutoClick();
+                }
+                if ((!ev.autoKeep && heldActive[slot]) || (ev.autoKeep && keepActive[slot])) {
+                    if (!ev.autoClick) {
+                        out.keyUp(ev);
+                    }
+                }
+                heldActive[slot] = false;
+            }
+            if (force) {
+                keepActive[slot] = false;
+            }
+        }
+    }
+
+    private void cancelTrackedControlsAndSurface(MotionEvent cancelEv, boolean refreshSurfaceCoords) {
+        if (!controlPointers.isEmpty()) {
+            Map<View, Integer> trackedSnapshot = new HashMap<>(controlPointers);
+            List<View> trackedControls = drainTrackedControlsForCancel(controlPointers);
+            for (View ctrl : trackedControls) {
+                Integer pid = trackedSnapshot.get(ctrl);
+                if (cancelEv != null && cancelEv.getPointerCount() > 0) {
+                    int pIdx = pid != null ? pointerIndex(cancelEv, pid) : -1;
+                    dispatchControl(ctrl, cancelEv, MotionEvent.ACTION_CANCEL, Math.max(0, pIdx));
+                } else if (ctrl instanceof FclButtonView) {
+                    ((FclButtonView) ctrl).cancelActiveTouch();
+                } else if (ctrl instanceof FclDirectionView) {
+                    ((FclDirectionView) ctrl).cancelActiveTouch();
+                }
+            }
+        }
+        if (!surfacePointers.isEmpty()) {
+            cancelSurfacePointers(cancelEv, refreshSurfaceCoords);
         }
     }
 
@@ -398,6 +609,7 @@ public class FclControllerView extends FrameLayout {
             return;
         }
         pendingRebuild = false;
+        editDragPins.clear();
         releaseAll();
         removeAllViews();
         controls.clear();
@@ -492,11 +704,23 @@ public class FclControllerView extends FrameLayout {
         prefs.edit().putString("fcl_pos_" + controller.id, obj.toString()).apply();
     }
 
+    static int[] resolveControlPosition(Map<String, int[]> pending,
+                                        Map<String, int[]> saved,
+                                        String id,
+                                        int defaultX,
+                                        int defaultY) {
+        int[] pos = (pending != null && id != null) ? pending.get(id) : null;
+        if (pos == null && saved != null && id != null) {
+            pos = saved.get(id);
+        }
+        if (pos != null) {
+            return pos;
+        }
+        return new int[]{defaultX, defaultY};
+    }
+
     private int[] positionFor(String id, FclController.BaseInfo info) {
-        int[] pos = pendingPositions.get(id);
-        if (pos == null) pos = savedPositions.get(id);
-        if (pos != null) return pos;
-        return new int[]{info.xPosition, info.yPosition};
+        return resolveControlPosition(pendingPositions, savedPositions, id, info.xPosition, info.yPosition);
     }
 
     private int childWidth(View child, int w, int h) {
@@ -559,17 +783,21 @@ public class FclControllerView extends FrameLayout {
             if (child instanceof FclButtonView) {
                 FclController.Button data = ((FclButtonView) child).data;
                 int[] pos = positionFor(data.id, data.baseInfo);
-                cx = pos[0] <= 0 ? 0 : (int) ((w - cw) * (pos[0] / 1000f));
-                cy = pos[1] <= 0 ? 0 : (int) ((h - ch) * (pos[1] / 1000f));
+                cx = layoutPxFor(pos[0], w, cw);
+                cy = layoutPxFor(pos[1], h, ch);
             } else if (child instanceof FclDirectionView) {
                 FclController.Direction data = ((FclDirectionView) child).data;
                 int[] pos = positionFor(data.id, data.baseInfo);
-                cx = pos[0] <= 0 ? 0 : (int) ((w - cw) * (pos[0] / 1000f));
-                cy = pos[1] <= 0 ? 0 : (int) ((h - ch) * (pos[1] / 1000f));
+                cx = layoutPxFor(pos[0], w, cw);
+                cy = layoutPxFor(pos[1], h, ch);
             }
-            if (child.getTranslationX() != 0f) child.setTranslationX(0f);
-            if (child.getTranslationY() != 0f) child.setTranslationY(0f);
-            child.layout(cx, cy, cx + cw, cy + ch);
+            boolean pinned = editDragPins.isPinned(child);
+            int[] origin = resolveLayoutOrigin(pinned, child.getLeft(), child.getTop(), cx, cy);
+            if (!pinned) {
+                if (child.getTranslationX() != 0f) child.setTranslationX(0f);
+                if (child.getTranslationY() != 0f) child.setTranslationY(0f);
+            }
+            child.layout(origin[0], origin[1], origin[0] + cw, origin[1] + ch);
         }
     }
 
@@ -680,6 +908,37 @@ public class FclControllerView extends FrameLayout {
         return editMode && attached && !hasOpenDialog;
     }
 
+    static final int DIALOG_BACK_PASS = 0;
+    static final int DIALOG_BACK_CLEAR_AND_PASS = 1;
+    static final int DIALOG_BACK_CONSUME_KEEP_PENDING = 2;
+    static final int DIALOG_BACK_CONSUME_AND_CLEAR = 3;
+
+    static int evaluateDialogOpeningBack(boolean openingBackPending,
+                                         boolean wildcard,
+                                         int triggerDeviceId,
+                                         long triggerDownTime,
+                                         int keyCode,
+                                         int action,
+                                         int repeatCount,
+                                         int eventDeviceId,
+                                         long eventDownTime) {
+        if (!openingBackPending || keyCode != KeyEvent.KEYCODE_BACK) {
+            return DIALOG_BACK_PASS;
+        }
+        boolean matches = wildcard
+                || (eventDeviceId == triggerDeviceId && eventDownTime == triggerDownTime);
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (repeatCount > 0) {
+                return matches ? DIALOG_BACK_CONSUME_KEEP_PENDING : DIALOG_BACK_PASS;
+            }
+            return DIALOG_BACK_CLEAR_AND_PASS;
+        }
+        if (action == KeyEvent.ACTION_UP) {
+            return matches ? DIALOG_BACK_CONSUME_AND_CLEAR : DIALOG_BACK_PASS;
+        }
+        return DIALOG_BACK_PASS;
+    }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (controller != null && getVisibility() == VISIBLE && !editMode
@@ -690,7 +949,7 @@ public class FclControllerView extends FrameLayout {
             if (action == MotionEvent.ACTION_CANCEL) {
                 if (nonTouch) {
                     if (shouldCancelTrackedOnNonTouch(action, nonTouch, hasActive)) {
-                        cancelAllControlsAndSurface(ev);
+                        cancelTrackedControlsAndSurface(ev, false);
                     }
                     return hasActive;
                 }
@@ -699,12 +958,15 @@ public class FclControllerView extends FrameLayout {
             }
             if (!shouldHandleTouchEvent(action, nonTouch)) {
                 if (shouldCancelTrackedOnNonTouch(action, nonTouch, hasActive)) {
-                    cancelAllControlsAndSurface(ev);
+                    cancelTrackedControlsAndSurface(ev, false);
                 }
                 return false;
             }
             if (action == MotionEvent.ACTION_DOWN && hitPassThrough(ev)) {
-                if (hasActive) {
+                // A DOWN carries only the new pointer, so it cannot cancel the older tracked
+                // pointers with correct coordinates; tear everything down with the original
+                // force semantics (also clears autoKeep latches) instead.
+                if (shouldForceReleaseOnPassThroughDown(hasActive)) {
                     releaseAll();
                 }
                 return false;
@@ -713,6 +975,10 @@ public class FclControllerView extends FrameLayout {
             return true;
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    static boolean shouldForceReleaseOnPassThroughDown(boolean hasActive) {
+        return hasActive;
     }
 
     private boolean hitPassThrough(MotionEvent ev) {
@@ -836,20 +1102,7 @@ public class FclControllerView extends FrameLayout {
                 break;
             }
             case MotionEvent.ACTION_CANCEL: {
-                for (Map.Entry<View, Integer> entry : new ArrayList<>(controlPointers.entrySet())) {
-                    int pIdx = pointerIndex(ev, entry.getValue());
-                    if (ev.getPointerCount() > 0) {
-                        dispatchControl(entry.getKey(), ev, MotionEvent.ACTION_CANCEL, Math.max(0, pIdx));
-                    } else if (entry.getKey() instanceof FclButtonView) {
-                        ((FclButtonView) entry.getKey()).releaseAll();
-                    } else if (entry.getKey() instanceof FclDirectionView) {
-                        ((FclDirectionView) entry.getKey()).releaseAll();
-                    }
-                }
-                controlPointers.clear();
-                if (!surfacePointers.isEmpty()) {
-                    cancelSurfacePointers(ev, true);
-                }
+                cancelTrackedControlsAndSurface(ev, true);
                 break;
             }
         }
@@ -1329,6 +1582,11 @@ public class FclControllerView extends FrameLayout {
         return dialog;
     }
 
+    /** True while any editor or edit-exit dialog is open (it owns window focus). */
+    public boolean hasOpenEditorDialog() {
+        return hasOpenOverlayDialog();
+    }
+
     private boolean hasOpenOverlayDialog() {
         boolean hadAny = !openEditorDialogs.isEmpty();
         if (exitEditDialog != null) {
@@ -1336,6 +1594,7 @@ public class FclControllerView extends FrameLayout {
                 return true;
             }
             exitEditDialog.setOnDismissListener(null);
+            exitEditDialog.setOnKeyListener(null);
             exitEditDialog = null;
         }
         for (int i = openEditorDialogs.size() - 1; i >= 0; i--) {
@@ -1345,6 +1604,7 @@ public class FclControllerView extends FrameLayout {
             }
             if (d != null) {
                 d.setOnDismissListener(null);
+                d.setOnKeyListener(null);
             }
             openEditorDialogs.remove(i);
         }
@@ -1367,6 +1627,7 @@ public class FclControllerView extends FrameLayout {
             Dialog dialog = snapshot.get(i);
             try {
                 dialog.setOnDismissListener(null);
+                dialog.setOnKeyListener(null);
                 if (dialog.isShowing()) {
                     dialog.dismiss();
                 }
@@ -1389,6 +1650,7 @@ public class FclControllerView extends FrameLayout {
     private void cleanupOverlayDialog(Dialog dialog) {
         if (dialog == null) return;
         dialog.setOnDismissListener(null);
+        dialog.setOnKeyListener(null);
         if (exitEditDialog == dialog) {
             exitEditDialog = null;
         }
@@ -1416,8 +1678,25 @@ public class FclControllerView extends FrameLayout {
         }
     }
 
-    public void promptExitEditMode() {
-        if (!canPromptExitEditMode(editMode, isAttachedToWindow(), hasOpenOverlayDialog())) return;
+    /** @return true only when this call opened a new exit-edit dialog. */
+    public boolean promptExitEditMode() {
+        return promptExitEditMode(false, false, 0, 0L, null);
+    }
+
+    /** @return true only when this call opened a new exit-edit dialog. */
+    public boolean promptExitEditMode(KeyEvent triggerEvent, Runnable onOpeningBackConsumed) {
+        boolean wildcard = triggerEvent == null;
+        int deviceId = triggerEvent != null ? triggerEvent.getDeviceId() : 0;
+        long downTime = triggerEvent != null ? triggerEvent.getDownTime() : 0L;
+        return promptExitEditMode(true, wildcard, deviceId, downTime, onOpeningBackConsumed);
+    }
+
+    private boolean promptExitEditMode(boolean openedByBack,
+                                    boolean wildcard,
+                                    int triggerDeviceId,
+                                    long triggerDownTime,
+                                    Runnable onOpeningBackConsumed) {
+        if (!canPromptExitEditMode(editMode, isAttachedToWindow(), hasOpenOverlayDialog())) return false;
         LinearLayout card = createEditorCard("保存修改？", "退出编辑模式前，请处理尚未保存的位置调整");
 
         TextView desc = new TextView(getContext());
@@ -1452,6 +1731,36 @@ public class FclControllerView extends FrameLayout {
 
         card.addView(actions);
         Dialog dialog = createEditorDialog(card, false);
+        if (openedByBack) {
+            final boolean[] openingBackPending = new boolean[]{true};
+            dialog.setOnKeyListener((d, keyCode, keyEvent) -> {
+                if (!openingBackPending[0] || keyEvent == null || keyCode != KeyEvent.KEYCODE_BACK) {
+                    return false;
+                }
+                int decision = evaluateDialogOpeningBack(
+                        openingBackPending[0], wildcard, triggerDeviceId, triggerDownTime,
+                        keyCode, keyEvent.getAction(), keyEvent.getRepeatCount(),
+                        keyEvent.getDeviceId(), keyEvent.getDownTime());
+                if (decision == DIALOG_BACK_CLEAR_AND_PASS) {
+                    openingBackPending[0] = false;
+                    if (onOpeningBackConsumed != null) {
+                        onOpeningBackConsumed.run();
+                    }
+                    return false;
+                }
+                if (decision == DIALOG_BACK_CONSUME_KEEP_PENDING) {
+                    return true;
+                }
+                if (decision == DIALOG_BACK_CONSUME_AND_CLEAR) {
+                    openingBackPending[0] = false;
+                    if (onOpeningBackConsumed != null) {
+                        onOpeningBackConsumed.run();
+                    }
+                    return true;
+                }
+                return false;
+            });
+        }
         btnContinue.setOnClickListener(v -> dialog.dismiss());
         btnDiscard.setOnClickListener(v -> {
             dialog.dismiss();
@@ -1464,10 +1773,13 @@ public class FclControllerView extends FrameLayout {
         exitEditDialog = dialog;
         if (!showOverlayDialog(dialog)) {
             dialog.setOnDismissListener(null);
+            dialog.setOnKeyListener(null);
             if (exitEditDialog == dialog) {
                 exitEditDialog = null;
             }
+            return false;
         }
+        return true;
     }
 
     private void openKeycodePicker(List<Integer> targetCodes, Runnable onApplied) {
@@ -1724,6 +2036,8 @@ public class FclControllerView extends FrameLayout {
         private boolean moved = false;
         private boolean longPressFired = false;
         private boolean pointerFollowActive = false;
+        private float editDownRawX;
+        private float editDownRawY;
         private float downX;
         private float downY;
         private float downParentX;
@@ -1735,8 +2049,29 @@ public class FclControllerView extends FrameLayout {
         private long firstClickTime = 0L;
         private boolean autoClickRunning = false;
         private FclController.Event autoClickEvent;
-        private final boolean[] keepActive = new boolean[4];
-        private final boolean[] heldActive = new boolean[4];
+        private final FclEventSlots slots = new FclEventSlots(new FclEventSlots.Output() {
+            @Override
+            public void keyDown(FclController.Event ev) {
+                FclButtonView.this.keyDown(ev);
+            }
+
+            @Override
+            public void keyUp(FclController.Event ev) {
+                FclButtonView.this.keyUp(ev);
+            }
+
+            @Override
+            public void startAutoClick(FclController.Event ev) {
+                FclButtonView.this.startAutoClick(ev);
+            }
+
+            @Override
+            public void stopAutoClick() {
+                FclButtonView.this.stopAutoClick();
+            }
+        });
+        private final boolean[] keepActive = slots.keepActive;
+        private final boolean[] heldActive = slots.heldActive;
 
         private final Runnable autoClickRunnable = new Runnable() {
             @Override
@@ -1758,25 +2093,29 @@ public class FclControllerView extends FrameLayout {
             this.textLines = (data.text != null && !data.text.isEmpty())
                     ? data.text.split("\n", -1) : null;
             this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
-            this.longPressRunnable = () -> {
-                Integer heldPointerId = controlPointers.get(this);
-                if (getVisibility() != VISIBLE || (surfaceForwarder != null && heldPointerId == null)) {
-                    return;
-                }
-                longPressFired = true;
-                boolean wasPressed = pressed;
-                trigger(this.data.longPressEvent, true, false, EVENT_LONG_PRESS);
-                if (!isControlStillHoldingPointer(heldPointerId, controlPointers.get(this),
-                        getVisibility() == VISIBLE)) {
-                    handler.removeCallbacks(longPressRunnable);
-                    return;
-                }
-                if (this.data.longPressEvent != null && this.data.longPressEvent.autoKeep
-                        && !keepActive[EVENT_LONG_PRESS]) {
-                    pressed = anyKeepActive();
-                }
-                if (pressed != wasPressed) {
-                    invalidate();
+            this.longPressRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    Integer heldPointerId = controlPointers.get(FclButtonView.this);
+                    if (getVisibility() != VISIBLE || (surfaceForwarder != null && heldPointerId == null)) {
+                        return;
+                    }
+                    longPressFired = true;
+                    boolean wasPressed = pressed;
+                    trigger(FclButtonView.this.data.longPressEvent, true, false, EVENT_LONG_PRESS);
+                    if (!isControlStillHoldingPointer(heldPointerId, controlPointers.get(FclButtonView.this),
+                            getVisibility() == VISIBLE)) {
+                        handler.removeCallbacks(this);
+                        return;
+                    }
+                    if (FclButtonView.this.data.longPressEvent != null
+                            && FclButtonView.this.data.longPressEvent.autoKeep
+                            && !keepActive[EVENT_LONG_PRESS]) {
+                        pressed = anyKeepActive();
+                    }
+                    if (pressed != wasPressed) {
+                        invalidate();
+                    }
                 }
             };
             setClickable(true);
@@ -1838,50 +2177,26 @@ public class FclControllerView extends FrameLayout {
 
         private void trigger(FclController.Event ev, boolean enabled, boolean tap, int slot) {
             if (ev == null || !enabled) return;
-            if (ev.autoKeep) {
-                if (keepActive[slot]) {
-                    keepActive[slot] = false;
-                    if (ev.autoClick) {
-                        stopAutoClick();
-                    } else {
-                        keyUp(ev);
-                    }
-                } else {
-                    keepActive[slot] = true;
-                    if (ev.autoClick) {
-                        startAutoClick(ev);
-                    } else {
-                        keyDown(ev);
-                    }
-                }
-            } else if (ev.autoClick) {
-                heldActive[slot] = true;
-                startAutoClick(ev);
-            } else if (tap) {
-                keyDown(ev);
-                keyUp(ev);
-            } else {
-                heldActive[slot] = true;
-                keyDown(ev);
-            }
+            slots.trigger(ev, tap, slot);
             sideEffects(ev);
         }
 
         private void releaseEvent(FclController.Event ev, boolean force, int slot) {
-            if (ev == null) return;
-            if (force || !ev.autoKeep) {
-                if (ev.autoClick && (heldActive[slot] || keepActive[slot])) {
-                    stopAutoClick();
-                }
-                if ((!ev.autoKeep && heldActive[slot]) || (ev.autoKeep && keepActive[slot])) {
-                    if (!ev.autoClick) {
-                        keyUp(ev);
-                    }
-                }
-                heldActive[slot] = false;
+            slots.release(ev, force, slot);
+        }
+
+        void cancelActiveTouch() {
+            handler.removeCallbacks(longPressRunnable);
+            if (longPressFired) {
+                releaseEvent(data.longPressEvent, false, EVENT_LONG_PRESS);
+                longPressFired = false;
             }
-            if (force) {
-                keepActive[slot] = false;
+            releaseEvent(data.pressEvent, false, EVENT_PRESS);
+            clickCount = 0;
+            boolean wasPressed = pressed;
+            pressed = anyKeepActive();
+            if (pressed != wasPressed) {
+                invalidate();
             }
         }
 
@@ -2054,32 +2369,43 @@ public class FclControllerView extends FrameLayout {
             return true;
         }
 
+        private void commitPendingPosition(float x, float y) {
+            commitDragPosition(data.id, this, x, y);
+        }
+
         private boolean handleEditTouch(MotionEvent ev) {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = ev.getX();
                     downY = ev.getY();
                     moved = false;
+                    editDownRawX = ev.getRawX();
+                    editDownRawY = ev.getRawY();
+                    beginEditDrag(this);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     float dx = ev.getX() - downX;
                     float dy = ev.getY() - downY;
-                    if (Math.abs(dx) > 2f || Math.abs(dy) > 2f) moved = true;
+                    if (exceedsEditDragSlop(ev.getRawX() - editDownRawX,
+                            ev.getRawY() - editDownRawY, editDragSlop())) {
+                        moved = true;
+                    }
                     float nx = clamp(getX() + dx, 0f, Math.max(0, getParentWidth() - getWidth()));
                     float ny = clamp(getY() + dy, 0f, Math.max(0, getParentHeight() - getHeight()));
                     setX(nx);
                     setY(ny);
+                    if (moved) {
+                        commitPendingPosition(nx, ny);
+                    }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
                     if (moved) {
-                        int pw = getParentWidth();
-                        int ph = getParentHeight();
-                        int xp = pw > getWidth() ? Math.round(getX() * 1000f / (pw - getWidth())) : 0;
-                        int yp = ph > getHeight() ? Math.round(getY() * 1000f / (ph - getHeight())) : 0;
-                        setPendingPosition(data.id, xp, yp);
-                    } else if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
+                        commitPendingPosition(getX(), getY());
+                    }
+                    endEditDrag(this);
+                    if (!moved && ev.getActionMasked() == MotionEvent.ACTION_UP) {
                         openPropertyDialog();
                     }
                     return true;
@@ -2496,6 +2822,8 @@ public class FclControllerView extends FrameLayout {
         private boolean sneakActive = false;
         private boolean startClick = false;
         private boolean moved = false;
+        private float editDownRawX;
+        private float editDownRawY;
         private int clickCount = 0;
         private long downTime;
         private long firstClickTime;
@@ -2747,6 +3075,17 @@ public class FclControllerView extends FrameLayout {
             sendFclKey(data.sneakKeycode, sneakActive ? 0 : 1);
         }
 
+        void cancelActiveTouch() {
+            clickCount = 0;
+            setDirs(false, false, false, false);
+            boolean rockerMoved = rockerOffsetX != 0f || rockerOffsetY != 0f;
+            rockerOffsetX = 0f;
+            rockerOffsetY = 0f;
+            if (rockerMoved) {
+                invalidate();
+            }
+        }
+
         public void releaseAll() {
             setDirs(false, false, false, false);
             if (sneakActive) {
@@ -2822,32 +3161,43 @@ public class FclControllerView extends FrameLayout {
             return true;
         }
 
+        private void commitPendingPosition(float x, float y) {
+            commitDragPosition(data.id, this, x, y);
+        }
+
         private boolean handleEditTouch(MotionEvent ev) {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = ev.getX();
                     downY = ev.getY();
                     moved = false;
+                    editDownRawX = ev.getRawX();
+                    editDownRawY = ev.getRawY();
+                    beginEditDrag(this);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     float dx = ev.getX() - downX;
                     float dy = ev.getY() - downY;
-                    if (Math.abs(dx) > 2f || Math.abs(dy) > 2f) moved = true;
+                    if (exceedsEditDragSlop(ev.getRawX() - editDownRawX,
+                            ev.getRawY() - editDownRawY, editDragSlop())) {
+                        moved = true;
+                    }
                     float nx = clamp(getX() + dx, 0f, Math.max(0, FclControllerView.this.getWidth() - getWidth()));
                     float ny = clamp(getY() + dy, 0f, Math.max(0, FclControllerView.this.getHeight() - getHeight()));
                     setX(nx);
                     setY(ny);
+                    if (moved) {
+                        commitPendingPosition(nx, ny);
+                    }
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
                     if (moved) {
-                        int pw = FclControllerView.this.getWidth();
-                        int ph = FclControllerView.this.getHeight();
-                        int xp = pw > getWidth() ? Math.round(getX() * 1000f / (pw - getWidth())) : 0;
-                        int yp = ph > getHeight() ? Math.round(getY() * 1000f / (ph - getHeight())) : 0;
-                        setPendingPosition(data.id, xp, yp);
-                    } else if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
+                        commitPendingPosition(getX(), getY());
+                    }
+                    endEditDrag(this);
+                    if (!moved && ev.getActionMasked() == MotionEvent.ACTION_UP) {
                         openDirectionDialog();
                     }
                     return true;
