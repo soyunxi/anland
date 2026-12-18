@@ -254,6 +254,76 @@ public class FclControllerTest {
     }
 
     @Test
+    public void softwareControlLayerPolicyAndSourceTextConstraints() throws Exception {
+        // Typical control (140/1000 of 1080 height, square) on a 1920x1080 screen
+        assertTrue(FclControllerView.shouldUseSoftwareControlLayer(true, 151, 151, 1920, 1080));
+        // Rollback switch and invalid sizes
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(false, 151, 151, 1920, 1080));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 0, 151, 1920, 1080));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 151, 151, 0, 1080));
+        // Near-fullscreen control must stay hardware (no screen-sized bitmap)
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 1920, 1080, 1920, 1080));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 1500, 1000, 1920, 1080));
+        // 25% boundary is inclusive
+        assertTrue(FclControllerView.shouldUseSoftwareControlLayer(true, 960, 540, 1920, 1080));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 961, 540, 1920, 1080));
+        // Dimension cap (4096px), area well under 25% on a 10000x10000 screen so only the cap can reject
+        assertTrue(FclControllerView.shouldUseSoftwareControlLayer(true, 4096, 100, 10000, 10000));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 4097, 100, 10000, 10000));
+        assertTrue(FclControllerView.shouldUseSoftwareControlLayer(true, 100, 4096, 10000, 10000));
+        assertFalse(FclControllerView.shouldUseSoftwareControlLayer(true, 100, 4097, 10000, 10000));
+
+        // Source-TEXT constraint check only. It does NOT verify control flow, call ordering at
+        // runtime, or Android View behavior; it only pins substrings in the source file and the
+        // textual order inside the applyControlLayerType method body.
+        Path p = Paths.get("src/main/java/com/anland/consumer/FclControllerView.java");
+        if (!Files.isRegularFile(p)) {
+            p = Paths.get("app/src/main/java/com/anland/consumer/FclControllerView.java");
+        }
+        String src = new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
+        // File-wide: exactly one setLayerType( occurrence in the source text.
+        assertEquals(1, countOccurrences(src, "setLayerType("));
+        assertTrue(src.contains("applyControlLayerType(child, cw, ch, w, h)"));
+
+        // Method-body scope: extract applyControlLayerType body by simple brace matching.
+        int sig = src.indexOf("private void applyControlLayerType(");
+        assertTrue(sig >= 0);
+        int open = src.indexOf('{', src.indexOf(')', sig));
+        int depth = 0;
+        int end = -1;
+        for (int i = open; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c == '{') depth++;
+            else if (c == '}' && --depth == 0) { end = i; break; }
+        }
+        assertTrue(open > 0 && end > open);
+        String body = src.substring(open, end + 1);
+        String guard = "if (!(child instanceof FclButtonView) && !(child instanceof FclDirectionView)) return;";
+        String call = "child.setLayerType(type, null)";
+        assertEquals(1, countOccurrences(body, "setLayerType("));
+        assertEquals(1, countOccurrences(body, call));
+        int guardIdx = body.indexOf(guard);
+        assertTrue(guardIdx >= 0);
+        assertTrue(guardIdx < body.indexOf(call));
+
+        // Source-text only: the invalid-size (else) branch of onMeasure must also call
+        // applyControlLayerType(child, 0, 0, w, h) after its UNSPECIFIED measure.
+        assertEquals(1, countOccurrences(src, "applyControlLayerType(child, 0, 0, w, h)"));
+        int unspec = src.indexOf("MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));\n"
+                .replace("\n", src.contains("\r\n") ? "\r\n" : "\n"));
+        int cleanup = src.indexOf("applyControlLayerType(child, 0, 0, w, h)");
+        assertTrue(unspec >= 0 && cleanup > unspec);
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int n = 0;
+        for (int i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) {
+            n++;
+        }
+        return n;
+    }
+
+    @Test
     public void backActionPrioritizesEditModesBeforePointerCaptureAndOverlayToggle() {
         assertEquals(MainActivity.FclPolicy.BACK_ACTION_EXIT_FCL_EDIT,
                 MainActivity.FclPolicy.resolveBackAction(true, true, true, true));

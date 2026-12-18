@@ -743,6 +743,34 @@ public class FclControllerView extends FrameLayout {
         return 0;
     }
 
+    /**
+     * Rollback switch: set to false to restore the previous HWUI drawing for controls.
+     * Controls only issue drawRoundRect/drawText, which the software Canvas fully supports.
+     */
+    static final boolean SOFTWARE_CONTROL_LAYERS = true;
+    /** Per-control layer bitmap guard: never allocate a near-screen-sized layer. */
+    static final int SOFTWARE_LAYER_MAX_AREA_PERCENT = 25;
+    static final int SOFTWARE_LAYER_MAX_DIMENSION_PX = 4096;
+
+    static boolean shouldUseSoftwareControlLayer(boolean enabled, int cw, int ch,
+            int screenW, int screenH) {
+        if (!enabled || cw <= 0 || ch <= 0 || screenW <= 0 || screenH <= 0) return false;
+        if (cw > SOFTWARE_LAYER_MAX_DIMENSION_PX || ch > SOFTWARE_LAYER_MAX_DIMENSION_PX) {
+            return false;
+        }
+        return (long) cw * ch * 100L <= (long) screenW * screenH * SOFTWARE_LAYER_MAX_AREA_PERCENT;
+    }
+
+    /** Only individual control children get a layer; this view and its parents stay untouched. */
+    private void applyControlLayerType(View child, int cw, int ch, int screenW, int screenH) {
+        if (!(child instanceof FclButtonView) && !(child instanceof FclDirectionView)) return;
+        int type = shouldUseSoftwareControlLayer(SOFTWARE_CONTROL_LAYERS, cw, ch, screenW, screenH)
+                ? LAYER_TYPE_SOFTWARE : LAYER_TYPE_NONE;
+        if (child.getLayerType() != type) {
+            child.setLayerType(type, null);
+        }
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int w = MeasureSpec.getSize(widthMeasureSpec);
@@ -760,10 +788,12 @@ public class FclControllerView extends FrameLayout {
                 child.measure(
                         MeasureSpec.makeMeasureSpec(cw, MeasureSpec.EXACTLY),
                         MeasureSpec.makeMeasureSpec(ch, MeasureSpec.EXACTLY));
+                applyControlLayerType(child, cw, ch, w, h);
             } else {
                 child.measure(
                         MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
                         MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                applyControlLayerType(child, 0, 0, w, h);
             }
         }
         setMeasuredDimension(w, h);
