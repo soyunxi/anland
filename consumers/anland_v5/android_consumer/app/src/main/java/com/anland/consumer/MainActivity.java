@@ -231,6 +231,12 @@ public class MainActivity extends Activity
     static final String DEFAULT_FCL_CONTROLLER_PORTRAIT = "00000001";
     private FclControllerView fclControllerView;
     private boolean mFclHiddenByBack = false;
+    private String mFclEditTarget = null;
+    private boolean mFclReloadPending = false;
+    private boolean mFclBackUpPending = false;
+    private boolean mFclBackWildcard = false;
+    private int mFclBackDeviceId = 0;
+    private long mFclBackDownTime = 0L;
     // Pointer ids of the grabbed evdev stream that belong to the HUD or the
     // floating keyboard rather than to the desktop.
     private final java.util.HashSet<Integer> grabbedOverlayPointers = new java.util.HashSet<>();
@@ -736,6 +742,7 @@ public class MainActivity extends Activity
             cancelProjectionTabletInput();
             releaseScreenTouches();
             mHudOverlay.reset();
+            hideFclController();
             if (virtualKeyboardView != null && virtualKeyboardView.getVisibility() == View.VISIBLE)
                 virtualKeyboardView.setVisibility(View.GONE);
             if (systemIme != null) systemIme.hideSystemKeyboard();
@@ -743,6 +750,9 @@ public class MainActivity extends Activity
         }
         attrs.screenBrightness = dimmed ? 0.01f : brightnessBeforeProjectionLock;
         getWindow().setAttributes(attrs);
+        if (!dimmed) {
+            applyFclPrefs(false, false);
+        }
     }
 
     private void runProjectionAction(ProjectionAction action) {
@@ -2441,8 +2451,8 @@ public class MainActivity extends Activity
         // backdrop and re-run the layout so the surface margin tracks the new mode.
         mKeyboardFloating = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean(KEY_KEYBOARD_FLOATING, false);
+        applyFclPrefs(true);
         refreshHudOverlay();
-        applyFclPrefs();
         if (virtualKeyboardView != null) {
             virtualKeyboardView.refreshKeyboardPreferences();
             if (virtualKeyboardView.getVisibility() == View.VISIBLE)
@@ -2539,6 +2549,7 @@ public class MainActivity extends Activity
         if (fclControllerView != null) {
             fclControllerView.releaseAll();
         }
+        clearFclBackTracking();
         releaseAllForwardedKeys();
         releaseScreenTouches();
         clearPointerCaptureBackTracking();
@@ -2585,8 +2596,12 @@ public class MainActivity extends Activity
         // released has to be lifted, or the desktop holds it until the user
         // presses that key again.
         if (fclControllerView != null) {
+            mFclEditTarget = null;
+            fclControllerView.dismissEditorDialogs();
+            fclControllerView.setEditMode(false);
             fclControllerView.releaseAll();
         }
+        clearFclBackTracking();
         releaseAllForwardedKeys();
         releaseScreenTouches();
         releasePointerCapture(false);
@@ -2758,8 +2773,13 @@ public class MainActivity extends Activity
                 updateTouchpadBounds(null);
                 if (mHudOverlay != null)
                     mHudOverlay.rebuildActiveLayout();
-                if (fclControllerView != null && isFclBottomMode())
-                    applyFclPrefs();
+                if (fclControllerView != null && isFclBottomMode()) {
+                    if (fclControllerView.isEditMode()) {
+                        fclControllerView.requestLayout();
+                    } else {
+                        applyFclPrefs(false);
+                    }
+                }
                 if (virtualKeyboardView != null)
                     virtualKeyboardView.updateScreenSize();
                 if (virtualKeyboardView != null
@@ -2791,8 +2811,9 @@ public class MainActivity extends Activity
     }
 
     private void refreshHudOverlay() {
-        if (mHudOverlay == null) return;
-        mHudOverlay.loadProfile();
+        if (mHudOverlay != null) {
+            mHudOverlay.loadProfile();
+        }
         applyHudVisibility();
     }
 
@@ -2803,34 +2824,29 @@ public class MainActivity extends Activity
      * and is empty until they add something.
      */
     void applyHudVisibility() {
-        if (mHudOverlay == null) return;
-        boolean controller = projection != null && projection.hasController();
         boolean locked = projectionDimLocked();
-        boolean keyboardUp = !locked && virtualKeyboardView != null
-                && virtualKeyboardView.getVisibility() == View.VISIBLE;
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        boolean wantHud = controller ? prefs.getBoolean(ProjectionSettings.KEY_USE_HUD, true)
-                : prefs.getBoolean(KEY_USE_HUD_OVERLAY, true);
-        if (isFclBottomMode() && !locked) {
-            wantHud = false;
+        if (mHudOverlay != null) {
+            boolean controller = projection != null && projection.hasController();
+            boolean keyboardUp = !locked && virtualKeyboardView != null
+                    && virtualKeyboardView.getVisibility() == View.VISIBLE;
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            boolean wantHud = controller ? prefs.getBoolean(ProjectionSettings.KEY_USE_HUD, true)
+                    : prefs.getBoolean(KEY_USE_HUD_OVERLAY, true);
+            if (isFclBottomMode() && !locked) {
+                wantHud = false;
+            }
+            int layer = keyboardUp ? HudOverlayView.LAYER_KEYBOARD
+                    : controller ? HudOverlayView.LAYER_PROJECTION : HudOverlayView.LAYER_HUD;
+            mHudOverlay.setDisplayLayer(layer, controller, locked);
+            int next = wantHud || locked ? View.VISIBLE : View.GONE;
+            if (next == View.GONE && mHudOverlay.getVisibility() != View.GONE) {
+                // A widget hidden under the finger never sees its ACTION_UP, so the
+                // gesture has to be cancelled here instead of ending in limbo.
+                cancelOverlayTouches();
+            }
+            mHudOverlay.setVisibility(next);
         }
-        int layer = keyboardUp ? HudOverlayView.LAYER_KEYBOARD
-                : controller ? HudOverlayView.LAYER_PROJECTION : HudOverlayView.LAYER_HUD;
-        mHudOverlay.setDisplayLayer(layer, controller, locked);
-        int next = wantHud || locked ? View.VISIBLE : View.GONE;
-        if (next == View.GONE && mHudOverlay.getVisibility() != View.GONE) {
-            // A widget hidden under the finger never sees its ACTION_UP, so the
-            // gesture has to be cancelled here instead of ending in limbo.
-            cancelOverlayTouches();
-        }
-        mHudOverlay.setVisibility(next);
-        if (locked) {
-            hideFclController();
-        } else if (isFclBottomMode() && !immersiveActive && !mFclHiddenByBack
-                && fclControllerView != null && fclControllerView.hasController()
-                && fclControllerView.getVisibility() != View.VISIBLE) {
-            showFclOverlay();
-        }
+        applyFclPrefs(false, locked);
     }
 
     // ==================== FCL Controller Overlay ====================
@@ -2867,39 +2883,107 @@ public class MainActivity extends Activity
         fclControllerView.setController(ctrl);
     }
 
-    private void applyFclPrefs() {
+    static boolean shouldReloadFclController(boolean forceReload, boolean reloadPending,
+                                             String currentControllerId, String targetControllerId) {
+        return forceReload || reloadPending
+                || currentControllerId == null
+                || !currentControllerId.equals(targetControllerId);
+    }
+
+    static boolean shouldConsumeFclEditRequest(boolean editRequested, boolean fclBottomMode,
+                                               boolean immersiveActive, boolean dimLocked) {
+        return editRequested && (!fclBottomMode || (!immersiveActive && !dimLocked));
+    }
+
+    static boolean shouldShowFclOverlay(boolean fclBottomMode, boolean immersiveActive,
+                                        boolean dimLocked, boolean hasController,
+                                        boolean hiddenByBack, boolean alwaysForeground) {
+        if (!fclBottomMode || immersiveActive || dimLocked || !hasController) {
+            return false;
+        }
+        return alwaysForeground || !hiddenByBack;
+    }
+
+    private void applyFclPrefs(boolean forceReload) {
+        applyFclPrefs(forceReload, projectionDimLocked());
+    }
+
+    private void applyFclPrefs(boolean forceReload, boolean dimLocked) {
         if (fclControllerView == null) return;
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         float sens = prefs.getFloat(KEY_MOUSE_ACCEL, 1.0f);
         fclControllerView.setMouseSensitivity(sens);
 
+        boolean fclMode = isFclBottomMode();
         boolean editRequested = prefs.getBoolean(KEY_FCL_EDIT_REQUESTED, false);
         String editTarget = prefs.getString(KEY_FCL_EDIT_TARGET, null);
-        if (editRequested) {
+        if (shouldConsumeFclEditRequest(editRequested, fclMode, immersiveActive, dimLocked)) {
             prefs.edit()
                     .putBoolean(KEY_FCL_EDIT_REQUESTED, false)
                     .remove(KEY_FCL_EDIT_TARGET)
                     .apply();
         }
 
-        if (!isFclBottomMode() || immersiveActive || projectionDimLocked()) {
-            fclControllerView.setEditMode(false);
+        if (!fclMode) {
+            mFclReloadPending = false;
             hideFclController();
             return;
         }
-
-        String targetId = (editRequested && editTarget != null && !editTarget.isEmpty())
-                ? editTarget : fclControllerId();
-        loadFclController(targetId);
-        if (!fclControllerView.hasController()) {
+        if (immersiveActive || dimLocked) {
+            if (forceReload) {
+                mFclReloadPending = true;
+            }
             hideFclController();
             return;
         }
 
         if (editRequested) {
+            mFclReloadPending = false;
+            String targetId = (editTarget != null && !editTarget.isEmpty())
+                    ? editTarget : fclControllerId();
+            mFclEditTarget = targetId;
+            fclControllerView.dismissEditorDialogs();
+            loadFclController(targetId);
+            if (!fclControllerView.hasController()) {
+                mFclEditTarget = null;
+                hideFclController();
+                return;
+            }
             mFclHiddenByBack = false;
             fclControllerView.setEditMode(true);
             showFclOverlay();
+            return;
+        }
+
+        if (fclControllerView.isEditMode()) {
+            FclController current = fclControllerView.getController();
+            String activeEditId = (mFclEditTarget != null && !mFclEditTarget.isEmpty())
+                    ? mFclEditTarget
+                    : (current != null ? current.id : fclControllerId());
+            mFclEditTarget = activeEditId;
+            if (current == null && activeEditId != null) {
+                loadFclController(activeEditId);
+            }
+            if (!fclControllerView.hasController()) {
+                hideFclController();
+                return;
+            }
+            mFclHiddenByBack = false;
+            showFclOverlay();
+            return;
+        }
+
+        mFclEditTarget = null;
+        String targetId = fclControllerId();
+        FclController current = fclControllerView.getController();
+        boolean reload = shouldReloadFclController(
+                forceReload, mFclReloadPending, current != null ? current.id : null, targetId);
+        mFclReloadPending = false;
+        if (reload) {
+            loadFclController(targetId);
+        }
+        if (!fclControllerView.hasController()) {
+            hideFclController();
             return;
         }
 
@@ -2907,10 +2991,11 @@ public class MainActivity extends Activity
         if (always) {
             mFclHiddenByBack = false;
         }
-        if (mFclHiddenByBack) {
-            hideFclController();
-        } else {
+        if (shouldShowFclOverlay(fclMode, immersiveActive, dimLocked,
+                fclControllerView.hasController(), mFclHiddenByBack, always)) {
             showFclOverlay();
+        } else {
+            hideFclController();
         }
     }
 
@@ -2926,10 +3011,67 @@ public class MainActivity extends Activity
 
     private void hideFclController() {
         if (fclControllerView == null) return;
+        mFclEditTarget = null;
+        fclControllerView.dismissEditorDialogs();
+        fclControllerView.setEditMode(false);
         fclControllerView.releaseAll();
         if (fclControllerView.getVisibility() != View.GONE) {
             fclControllerView.setVisibility(View.GONE);
         }
+    }
+
+    private void clearFclBackTracking() {
+        mFclBackUpPending = false;
+        mFclBackWildcard = false;
+        mFclBackDeviceId = 0;
+        mFclBackDownTime = 0L;
+    }
+
+    private void trackFclBack(KeyEvent event) {
+        mFclBackUpPending = true;
+        mFclBackWildcard = event == null;
+        if (event != null) {
+            mFclBackDeviceId = event.getDeviceId();
+            mFclBackDownTime = event.getDownTime();
+        }
+    }
+
+    private boolean matchesTrackedFclBack(KeyEvent event) {
+        return mFclBackUpPending
+                && (mFclBackWildcard
+                    || (mFclBackDeviceId == event.getDeviceId()
+                        && mFclBackDownTime == event.getDownTime()));
+    }
+
+    private boolean handleFclBackKey(KeyEvent event) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_BACK
+                || isMouseKeyEvent(event) || isKeyboardBackKey(event)) {
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (event.getRepeatCount() > 0) {
+                return matchesTrackedFclBack(event);
+            }
+            clearFclBackTracking();
+            if (fclControllerView != null && fclControllerView.isEditMode()) {
+                trackFclBack(event);
+                fclControllerView.promptExitEditMode();
+                return true;
+            }
+            if (isFclBottomMode() && !isFclAlwaysForeground()
+                    && !immersiveActive && !projectionDimLocked()
+                    && (mHudOverlay == null || !mHudOverlay.isEditMode())) {
+                trackFclBack(event);
+                toggleFclControllerOverlay();
+                return true;
+            }
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP && matchesTrackedFclBack(event)) {
+            clearFclBackTracking();
+            return true;
+        }
+        return false;
     }
 
     private void toggleFclControllerOverlay() {
@@ -3513,7 +3655,7 @@ public class MainActivity extends Activity
             // A control held through the grabbed stream will never get its
             // ACTION_UP once Android owns the panel again.
             cancelOverlayTouches();
-            applyFclPrefs();
+            applyFclPrefs(false);
             if (mRoot != null)
                 mRoot.post(this::syncPointerCapture);
         }
@@ -3681,6 +3823,8 @@ public class MainActivity extends Activity
         // Swallow Android's duplicate KEYCODE_BACK so it does not release capture.
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && isMouseKeyEvent(event))
             return true;
+        if (handleFclBackKey(event))
+            return true;
         if (softShortcut && !projectionDimLocked()) {
             toggleSoftKeyboard(event);
             return true;
@@ -3705,19 +3849,6 @@ public class MainActivity extends Activity
         if (event.getRepeatCount() > 0)
             return true;
 
-        if (keyCode == KeyEvent.KEYCODE_BACK
-                && !isMouseKeyEvent(event) && !isKeyboardBackKey(event)) {
-            if (fclControllerView != null && fclControllerView.isEditMode()) {
-                fclControllerView.promptExitEditMode();
-                return true;
-            }
-            if (isFclBottomMode() && !isFclAlwaysForeground()
-                    && !immersiveActive && !projectionDimLocked()) {
-                toggleFclControllerOverlay();
-                return true;
-            }
-        }
-
         forwardKeyToLinux(event);
         return true;
     }
@@ -3733,6 +3864,7 @@ public class MainActivity extends Activity
             return;
         }
         if (fclControllerView != null && fclControllerView.isEditMode()) {
+            trackFclBack(null);
             fclControllerView.promptExitEditMode();
             return;
         }
@@ -3748,7 +3880,8 @@ public class MainActivity extends Activity
             showPointerCaptureReleasedToast();
             return;
         }
-        if (isFclBottomMode() && !isFclAlwaysForeground()) {
+        if (isFclBottomMode() && !isFclAlwaysForeground() && !immersiveActive) {
+            trackFclBack(null);
             toggleFclControllerOverlay();
             return;
         }

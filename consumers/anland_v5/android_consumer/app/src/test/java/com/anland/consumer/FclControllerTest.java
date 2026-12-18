@@ -1,5 +1,8 @@
 package com.anland.consumer;
 
+import android.view.InputDevice;
+import android.view.MotionEvent;
+
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -83,5 +86,108 @@ public class FclControllerTest {
         assertEquals("SPACE", FclControllerView.keycodeLabel(57));
         assertEquals("鼠标左键", FclControllerView.keycodeLabel(FclControllerView.FCL_MOUSE_LEFT));
         assertEquals("滚轮上", FclControllerView.keycodeLabel(FclControllerView.FCL_MOUSE_SCROLL_UP));
+    }
+
+    @Test
+    public void distinguishesNonTouchscreenSourcesAndTools() {
+        assertFalse(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER));
+        assertFalse(FclControllerView.isNonTouchscreenSource(
+                0, MotionEvent.TOOL_TYPE_UNKNOWN));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_TOUCHPAD, MotionEvent.TOOL_TYPE_FINGER));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_STYLUS));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_ERASER));
+        assertTrue(FclControllerView.isNonTouchscreenSource(
+                InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_MOUSE));
+    }
+
+    @Test
+    public void cancelEventsAlwaysHandledBeforeNonTouchscreenFilter() {
+        assertTrue(FclControllerView.shouldHandleTouchEvent(MotionEvent.ACTION_CANCEL, true));
+        assertTrue(FclControllerView.shouldHandleTouchEvent(MotionEvent.ACTION_CANCEL, false));
+        assertFalse(FclControllerView.shouldHandleTouchEvent(MotionEvent.ACTION_DOWN, true));
+        assertFalse(FclControllerView.shouldHandleTouchEvent(MotionEvent.ACTION_MOVE, true));
+        assertTrue(FclControllerView.shouldHandleTouchEvent(MotionEvent.ACTION_DOWN, false));
+    }
+
+    @Test
+    public void surfaceCancelMetadataNeverLeaksMouseOrStylusSource() {
+        assertFalse(FclControllerView.canUseCancelEventMetadata(
+                true, InputDevice.SOURCE_MOUSE, true));
+        assertFalse(FclControllerView.canUseCancelEventMetadata(
+                false, InputDevice.SOURCE_TOUCHSCREEN, false));
+        assertFalse(FclControllerView.canUseCancelEventMetadata(
+                true, 0, false));
+        assertTrue(FclControllerView.canUseCancelEventMetadata(
+                true, InputDevice.SOURCE_TOUCHSCREEN, false));
+
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN,
+                FclControllerView.resolveSurfaceCancelSource(
+                        InputDevice.SOURCE_TOUCHSCREEN, InputDevice.SOURCE_MOUSE, false));
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN,
+                FclControllerView.resolveSurfaceCancelSource(
+                        InputDevice.SOURCE_MOUSE, InputDevice.SOURCE_MOUSE, false));
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN,
+                FclControllerView.resolveSurfaceCancelSource(
+                        0, InputDevice.SOURCE_MOUSE, true));
+        assertEquals(InputDevice.SOURCE_TOUCHSCREEN,
+                FclControllerView.resolveSurfaceCancelSource(
+                        0, InputDevice.SOURCE_TOUCHSCREEN, true));
+
+        assertEquals(MotionEvent.TOOL_TYPE_FINGER,
+                FclControllerView.resolveSurfaceCancelToolType(MotionEvent.TOOL_TYPE_MOUSE));
+        assertEquals(MotionEvent.TOOL_TYPE_FINGER,
+                FclControllerView.resolveSurfaceCancelToolType(MotionEvent.TOOL_TYPE_STYLUS));
+        assertEquals(MotionEvent.TOOL_TYPE_FINGER,
+                FclControllerView.resolveSurfaceCancelToolType(MotionEvent.TOOL_TYPE_ERASER));
+        assertEquals(MotionEvent.TOOL_TYPE_FINGER,
+                FclControllerView.resolveSurfaceCancelToolType(MotionEvent.TOOL_TYPE_FINGER));
+    }
+
+    @Test
+    public void buttonActionDownStopsWhenPointerRemovedOrHiddenByGroupToggle() {
+        assertTrue(FclControllerView.isControlStillHoldingPointer(3, 3, true));
+        assertFalse(FclControllerView.isControlStillHoldingPointer(3, null, false));
+        assertFalse(FclControllerView.isControlStillHoldingPointer(3, null, true));
+        assertFalse(FclControllerView.isControlStillHoldingPointer(3, 4, true));
+        assertFalse(FclControllerView.isControlStillHoldingPointer(null, null, false));
+        assertTrue(FclControllerView.isControlStillHoldingPointer(null, null, true));
+    }
+
+    @Test
+    public void exitEditModePromptRequiresEditModeAttachedAndNoOpenDialog() {
+        assertTrue(FclControllerView.canPromptExitEditMode(true, true, false));
+        assertFalse(FclControllerView.canPromptExitEditMode(true, true, true));
+        assertFalse(FclControllerView.canPromptExitEditMode(false, true, false));
+        assertFalse(FclControllerView.canPromptExitEditMode(true, false, false));
+    }
+
+    @Test
+    public void projectionDimUnlockRestoresCurrentOrientationControllerAndVisibility() {
+        // Reload needed after orientation change, cold start while locked, or deferred forceReload
+        assertTrue(MainActivity.shouldReloadFclController(false, false, null, "00000001"));
+        assertTrue(MainActivity.shouldReloadFclController(false, false, "00000000", "00000001"));
+        assertTrue(MainActivity.shouldReloadFclController(false, true, "00000000", "00000000"));
+        assertFalse(MainActivity.shouldReloadFclController(false, false, "00000001", "00000001"));
+
+        // Do not drop edit request while dim-locked or immersive in FCL mode
+        assertFalse(MainActivity.shouldConsumeFclEditRequest(true, true, false, true));
+        assertFalse(MainActivity.shouldConsumeFclEditRequest(true, true, true, false));
+        assertTrue(MainActivity.shouldConsumeFclEditRequest(true, true, false, false));
+        assertTrue(MainActivity.shouldConsumeFclEditRequest(true, false, false, true));
+
+        // Visibility restored after unlock unless hidden by back (overridden by alwaysForeground)
+        assertFalse(MainActivity.shouldShowFclOverlay(true, false, true, true, false, false));
+        assertTrue(MainActivity.shouldShowFclOverlay(true, false, false, true, false, false));
+        assertFalse(MainActivity.shouldShowFclOverlay(true, false, false, true, true, false));
+        assertTrue(MainActivity.shouldShowFclOverlay(true, false, false, true, true, true));
+        assertFalse(MainActivity.shouldShowFclOverlay(true, false, false, false, false, true));
     }
 }

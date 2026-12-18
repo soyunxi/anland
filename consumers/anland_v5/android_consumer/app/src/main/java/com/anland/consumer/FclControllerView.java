@@ -15,6 +15,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextPaint;
@@ -22,6 +23,7 @@ import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -43,12 +45,11 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 
 /**
  * Overlay view rendering FoldCraftLauncher (FCL) controller layouts, routing
@@ -143,22 +144,37 @@ public class FclControllerView extends FrameLayout {
         boolean onSurfaceTouch(MotionEvent event);
     }
 
+    private static final class TrackedSurfacePointer {
+        final MotionEvent.PointerProperties props = new MotionEvent.PointerProperties();
+        final MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<View> controls = new ArrayList<>();
     private final Map<String, Boolean> groupVisible = new HashMap<>();
     private final List<View> passThroughViews = new ArrayList<>();
     private final Map<View, Integer> controlPointers = new HashMap<>();
-    private final Set<Integer> surfacePointerIds = new HashSet<>();
+    private final LinkedHashMap<Integer, TrackedSurfacePointer> surfacePointers = new LinkedHashMap<>();
     private final Map<String, int[]> savedPositions = new HashMap<>();
     private final Map<String, int[]> pendingPositions = new HashMap<>();
+    private final List<Dialog> openEditorDialogs = new ArrayList<>();
     private final float density;
 
+    private Dialog exitEditDialog;
     private FclController controller;
     private Bridge bridge;
     private SurfaceTouchForwarder surfaceForwarder;
     private float mouseSensitivity = 1.0f;
     private boolean editMode = false;
-    private int openEditorDialogCount = 0;
+    private boolean pendingRebuild = false;
+    private long surfaceDownTime = 0L;
+    private int surfaceSource = InputDevice.SOURCE_TOUCHSCREEN;
+    private int surfaceDeviceId = 0;
+    private int surfaceMetaState = 0;
+    private float surfaceXPrecision = 1.0f;
+    private float surfaceYPrecision = 1.0f;
+    private int surfaceEdgeFlags = 0;
+    private int surfaceFlags = 0;
 
     public FclControllerView(Context context) {
         super(context);
@@ -209,9 +225,18 @@ public class FclControllerView extends FrameLayout {
     }
 
     public void setEditMode(boolean edit) {
-        if (this.editMode == edit) return;
+        if (this.editMode == edit) {
+            if (!edit) {
+                dismissEditorDialogs();
+                pendingPositions.clear();
+            }
+            return;
+        }
         this.editMode = edit;
-        if (!edit) {
+        if (edit) {
+            releaseAll();
+        } else {
+            dismissEditorDialogs();
             pendingPositions.clear();
         }
         for (int i = 0; i < getChildCount(); i++) {
@@ -263,15 +288,25 @@ public class FclControllerView extends FrameLayout {
 
     @Override
     public void setVisibility(int visibility) {
-        if (visibility != VISIBLE && getVisibility() == VISIBLE) {
+        if (visibility != VISIBLE) {
+            dismissEditorDialogs();
+            setEditMode(false);
             releaseAll();
-            controlPointers.clear();
-            surfacePointerIds.clear();
         }
         super.setVisibility(visibility);
+        if (visibility == VISIBLE && pendingRebuild && controller != null
+                && getWidth() > 0 && getHeight() > 0) {
+            scheduleRebuild();
+        }
     }
 
     public void releaseAll() {
+        cancelAllControlsAndSurface(null);
+    }
+
+    private void cancelAllControlsAndSurface(MotionEvent cancelEv) {
+        controlPointers.clear();
+        cancelSurfacePointers(cancelEv, false);
         for (View v : controls) {
             if (v instanceof FclButtonView) {
                 ((FclButtonView) v).releaseAll();
@@ -314,24 +349,32 @@ public class FclControllerView extends FrameLayout {
     protected void onDetachedFromWindow() {
         removeCallbacks(rebuildRunnable);
         removeCallbacks(relayoutRunnable);
+        dismissEditorDialogs();
+        setEditMode(false);
         releaseAll();
         super.onDetachedFromWindow();
     }
 
     public void rebuild() {
         removeCallbacks(rebuildRunnable);
-        if (controller == null) return;
+        if (controller == null) {
+            pendingRebuild = false;
+            releaseAll();
+            removeAllViews();
+            controls.clear();
+            groupVisible.clear();
+            return;
+        }
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) {
-            if (getVisibility() != GONE) {
-                scheduleRebuild();
-            }
+            // Defer until onSizeChanged reports valid dimensions; never spin-post.
+            releaseAll();
+            pendingRebuild = true;
             return;
         }
+        pendingRebuild = false;
         releaseAll();
-        controlPointers.clear();
-        surfacePointerIds.clear();
         removeAllViews();
         controls.clear();
         groupVisible.clear();
@@ -510,9 +553,11 @@ public class FclControllerView extends FrameLayout {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0 || controller == null) return;
-        if (controls.isEmpty()) {
+        if (pendingRebuild || controls.isEmpty()) {
             if (getVisibility() == VISIBLE) {
                 scheduleRebuild();
+            } else {
+                pendingRebuild = true;
             }
         } else if (w != oldw || h != oldh) {
             removeCallbacks(relayoutRunnable);
@@ -524,14 +569,98 @@ public class FclControllerView extends FrameLayout {
     // Multi-touch routing between FCL controls and underlying surface
     // =========================================================================
 
+    static boolean isNonTouchscreenSource(int source, int toolType) {
+        if (toolType == MotionEvent.TOOL_TYPE_MOUSE
+                || toolType == MotionEvent.TOOL_TYPE_STYLUS
+                || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            return true;
+        }
+        if ((source & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) {
+            return false;
+        }
+        return source != 0;
+    }
+
+    private static boolean isNonTouchscreenEvent(MotionEvent ev) {
+        int source = ev.getSource();
+        int count = ev.getPointerCount();
+        if (count <= 0) {
+            return isNonTouchscreenSource(source, MotionEvent.TOOL_TYPE_UNKNOWN);
+        }
+        for (int i = 0; i < count; i++) {
+            if (isNonTouchscreenSource(source, ev.getToolType(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean shouldHandleTouchEvent(int actionMasked, boolean nonTouchscreen) {
+        return actionMasked == MotionEvent.ACTION_CANCEL || !nonTouchscreen;
+    }
+
+    static boolean canUseCancelEventMetadata(boolean refreshCoordsFromEvent,
+                                             int eventSource,
+                                             boolean eventNonTouchscreen) {
+        return refreshCoordsFromEvent && eventSource != 0 && !eventNonTouchscreen;
+    }
+
+    static int resolveSurfaceCancelSource(int savedSource, int eventSource, boolean useEventMeta) {
+        int candidate = useEventMeta ? eventSource : savedSource;
+        if (candidate == 0 || isNonTouchscreenSource(candidate, MotionEvent.TOOL_TYPE_UNKNOWN)) {
+            return InputDevice.SOURCE_TOUCHSCREEN;
+        }
+        return candidate;
+    }
+
+    static int resolveSurfaceCancelToolType(int toolType) {
+        if (toolType == MotionEvent.TOOL_TYPE_MOUSE
+                || toolType == MotionEvent.TOOL_TYPE_STYLUS
+                || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            return MotionEvent.TOOL_TYPE_FINGER;
+        }
+        return toolType;
+    }
+
+    static boolean isControlStillHoldingPointer(Integer beforePointerId,
+                                                Integer afterPointerId,
+                                                boolean stillVisible) {
+        if (!stillVisible) {
+            return false;
+        }
+        if (beforePointerId != null) {
+            return beforePointerId.equals(afterPointerId);
+        }
+        return true;
+    }
+
+    static boolean canPromptExitEditMode(boolean editMode, boolean attached, boolean hasOpenDialog) {
+        return editMode && attached && !hasOpenDialog;
+    }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (controller != null && getVisibility() == VISIBLE && !editMode
                 && surfaceForwarder != null) {
-            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN
-                    && controlPointers.isEmpty() && surfacePointerIds.isEmpty()
-                    && hitPassThrough(ev)) {
-                return super.dispatchTouchEvent(ev);
+            int action = ev.getActionMasked();
+            boolean nonTouch = isNonTouchscreenEvent(ev);
+            if (action == MotionEvent.ACTION_CANCEL) {
+                if (nonTouch) {
+                    boolean hadActive = !controlPointers.isEmpty() || !surfacePointers.isEmpty();
+                    cancelAllControlsAndSurface(ev);
+                    return hadActive;
+                }
+                routeTouchEvent(ev);
+                return true;
+            }
+            if (!shouldHandleTouchEvent(action, nonTouch)) {
+                return false;
+            }
+            if (action == MotionEvent.ACTION_DOWN && hitPassThrough(ev)) {
+                if (!controlPointers.isEmpty() || !surfacePointers.isEmpty()) {
+                    releaseAll();
+                }
+                return false;
             }
             routeTouchEvent(ev);
             return true;
@@ -584,7 +713,8 @@ public class FclControllerView extends FrameLayout {
     private void routeTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
         int idx = ev.getActionIndex();
-        View hit = controlAt(ev.getX(idx), ev.getY(idx));
+        View hit = (ev.getPointerCount() > 0 && idx >= 0 && idx < ev.getPointerCount())
+                ? controlAt(ev.getX(idx), ev.getY(idx)) : null;
 
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
@@ -596,9 +726,8 @@ public class FclControllerView extends FrameLayout {
                     }
                     controlPointers.clear();
                 }
-                if (!surfacePointerIds.isEmpty()) {
-                    forwardSurface(ev, MotionEvent.ACTION_CANCEL, -1);
-                    surfacePointerIds.clear();
+                if (!surfacePointers.isEmpty()) {
+                    cancelSurfacePointers(ev, false);
                 }
                 if (hit != null) {
                     controlPointers.put(hit, ev.getPointerId(idx));
@@ -637,23 +766,42 @@ public class FclControllerView extends FrameLayout {
                 if (ctrl != null) {
                     dispatchControl(ctrl, ev, MotionEvent.ACTION_UP, idx);
                     controlPointers.remove(ctrl);
-                } else if (surfacePointerIds.contains(pid)) {
-                    int outAction = surfacePointerIds.size() == 1
+                } else if (surfacePointers.containsKey(pid)) {
+                    int outAction = surfacePointers.size() == 1
                             ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP;
                     forwardSurface(ev, outAction, pid);
-                    surfacePointerIds.remove(pid);
+                    surfacePointers.remove(pid);
+                    if (surfacePointers.isEmpty()) {
+                        surfaceDownTime = 0L;
+                    }
+                }
+                if (action == MotionEvent.ACTION_UP) {
+                    if (!controlPointers.isEmpty()) {
+                        for (View stale : new ArrayList<>(controlPointers.keySet())) {
+                            dispatchControl(stale, ev, MotionEvent.ACTION_CANCEL, idx);
+                        }
+                        controlPointers.clear();
+                    }
+                    if (!surfacePointers.isEmpty()) {
+                        cancelSurfacePointers(ev, false);
+                    }
                 }
                 break;
             }
             case MotionEvent.ACTION_CANCEL: {
                 for (Map.Entry<View, Integer> entry : new ArrayList<>(controlPointers.entrySet())) {
                     int pIdx = pointerIndex(ev, entry.getValue());
-                    dispatchControl(entry.getKey(), ev, MotionEvent.ACTION_CANCEL, Math.max(0, pIdx));
+                    if (ev.getPointerCount() > 0) {
+                        dispatchControl(entry.getKey(), ev, MotionEvent.ACTION_CANCEL, Math.max(0, pIdx));
+                    } else if (entry.getKey() instanceof FclButtonView) {
+                        ((FclButtonView) entry.getKey()).releaseAll();
+                    } else if (entry.getKey() instanceof FclDirectionView) {
+                        ((FclDirectionView) entry.getKey()).releaseAll();
+                    }
                 }
                 controlPointers.clear();
-                if (!surfacePointerIds.isEmpty()) {
-                    forwardSurface(ev, MotionEvent.ACTION_CANCEL, -1);
-                    surfacePointerIds.clear();
+                if (!surfacePointers.isEmpty()) {
+                    cancelSurfacePointers(ev, true);
                 }
                 break;
             }
@@ -672,42 +820,130 @@ public class FclControllerView extends FrameLayout {
         }
     }
 
+    private void updateSurfaceStreamMeta(MotionEvent ev) {
+        int src = ev.getSource();
+        if (src != 0 && !isNonTouchscreenSource(src, MotionEvent.TOOL_TYPE_UNKNOWN)) {
+            surfaceSource = src;
+        }
+        surfaceDeviceId = ev.getDeviceId();
+        surfaceMetaState = ev.getMetaState();
+        surfaceXPrecision = ev.getXPrecision();
+        surfaceYPrecision = ev.getYPrecision();
+        surfaceEdgeFlags = ev.getEdgeFlags();
+        surfaceFlags = ev.getFlags();
+    }
+
     private void surfacePointerDown(MotionEvent ev, int idx) {
         int pid = ev.getPointerId(idx);
-        if (!surfacePointerIds.add(pid)) return;
-        int outAction = surfacePointerIds.size() == 1
+        if (surfacePointers.containsKey(pid)) return;
+        boolean firstSurfacePointer = surfacePointers.isEmpty();
+        if (firstSurfacePointer) {
+            surfaceDownTime = (ev.getActionMasked() == MotionEvent.ACTION_DOWN)
+                    ? ev.getDownTime() : ev.getEventTime();
+        }
+        TrackedSurfacePointer tracked = new TrackedSurfacePointer();
+        ev.getPointerProperties(idx, tracked.props);
+        ev.getPointerCoords(idx, tracked.coords);
+        surfacePointers.put(pid, tracked);
+        updateSurfaceStreamMeta(ev);
+        int outAction = firstSurfacePointer
                 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_POINTER_DOWN;
         forwardSurface(ev, outAction, pid);
     }
 
-    private void forwardSurface(MotionEvent ev, int maskedAction, int actionPointerId) {
-        if (surfaceForwarder == null || surfacePointerIds.isEmpty()) return;
-        int count = 0;
-        for (int i = 0; i < ev.getPointerCount(); i++) {
-            if (surfacePointerIds.contains(ev.getPointerId(i))) count++;
+    private void cancelSurfacePointers(MotionEvent sourceEv, boolean refreshCoordsFromEvent) {
+        if (surfacePointers.isEmpty()) {
+            surfaceDownTime = 0L;
+            return;
         }
-        if (count == 0) return;
+        List<TrackedSurfacePointer> snapshot = new ArrayList<>(surfacePointers.values());
+        long downTime = surfaceDownTime;
+        int source = surfaceSource;
+        int deviceId = surfaceDeviceId;
+        int metaState = surfaceMetaState;
+        float xPrec = surfaceXPrecision;
+        float yPrec = surfaceYPrecision;
+        int edgeFlags = surfaceEdgeFlags;
+        int flags = surfaceFlags;
 
+        surfacePointers.clear();
+        surfaceDownTime = 0L;
+
+        if (surfaceForwarder == null) return;
+
+        boolean sourceEvNonTouch = sourceEv != null && isNonTouchscreenEvent(sourceEv);
+        boolean useEventMeta = canUseCancelEventMetadata(
+                refreshCoordsFromEvent,
+                sourceEv != null ? sourceEv.getSource() : 0,
+                sourceEvNonTouch);
+        int count = snapshot.size();
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
         MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-        int actionIndex = -1;
-        int out = 0;
-        for (int i = 0; i < ev.getPointerCount(); i++) {
-            int pid = ev.getPointerId(i);
-            if (!surfacePointerIds.contains(pid)) continue;
+        for (int i = 0; i < count; i++) {
+            TrackedSurfacePointer tracked = snapshot.get(i);
             MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
             MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
-            ev.getPointerProperties(i, p);
-            ev.getPointerCoords(i, c);
-            props[out] = p;
-            coords[out] = c;
-            if (pid == actionPointerId) actionIndex = out;
-            out++;
+            int pIdx = useEventMeta ? pointerIndex(sourceEv, tracked.props.id) : -1;
+            if (pIdx >= 0) {
+                sourceEv.getPointerProperties(pIdx, p);
+                sourceEv.getPointerCoords(pIdx, c);
+            } else {
+                p.copyFrom(tracked.props);
+                c.copyFrom(tracked.coords);
+            }
+            p.toolType = resolveSurfaceCancelToolType(p.toolType);
+            props[i] = p;
+            coords[i] = c;
         }
+        long eventTime = sourceEv != null ? sourceEv.getEventTime() : SystemClock.uptimeMillis();
+        long effectiveDownTime = downTime > 0L ? downTime : eventTime;
+        if (eventTime < effectiveDownTime) {
+            eventTime = effectiveDownTime;
+        }
+        int effectiveMeta = useEventMeta ? sourceEv.getMetaState() : metaState;
+        float effectiveXPrec = useEventMeta ? sourceEv.getXPrecision() : xPrec;
+        float effectiveYPrec = useEventMeta ? sourceEv.getYPrecision() : yPrec;
+        int effectiveDeviceId = useEventMeta ? sourceEv.getDeviceId() : deviceId;
+        int effectiveEdgeFlags = useEventMeta ? sourceEv.getEdgeFlags() : edgeFlags;
+        int effectiveSource = resolveSurfaceCancelSource(
+                source,
+                sourceEv != null ? sourceEv.getSource() : 0,
+                useEventMeta);
+        int effectiveFlags = useEventMeta ? sourceEv.getFlags() : flags;
+
+        MotionEvent cancel = MotionEvent.obtain(
+                effectiveDownTime, eventTime, MotionEvent.ACTION_CANCEL,
+                count, props, coords,
+                effectiveMeta, 0, effectiveXPrec, effectiveYPrec,
+                effectiveDeviceId, effectiveEdgeFlags, effectiveSource, effectiveFlags);
+        try {
+            surfaceForwarder.onSurfaceTouch(cancel);
+        } finally {
+            cancel.recycle();
+        }
+    }
+
+    private void forwardSurface(MotionEvent ev, int maskedAction, int actionPointerId) {
+        if (surfaceForwarder == null || surfacePointers.isEmpty()) return;
+        int count = 0;
+        int actionIndex = -1;
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            int pid = ev.getPointerId(i);
+            TrackedSurfacePointer tracked = surfacePointers.get(pid);
+            if (tracked != null) {
+                ev.getPointerProperties(i, tracked.props);
+                ev.getPointerCoords(i, tracked.coords);
+                if (pid == actionPointerId) actionIndex = count;
+                count++;
+            }
+        }
+        if (count == 0) return;
         if ((maskedAction == MotionEvent.ACTION_POINTER_DOWN || maskedAction == MotionEvent.ACTION_POINTER_UP)
                 && actionIndex < 0) {
             return;
         }
+        updateSurfaceStreamMeta(ev);
+
         int action = maskedAction;
         if (action == MotionEvent.ACTION_POINTER_DOWN && count == 1) {
             action = MotionEvent.ACTION_DOWN;
@@ -717,10 +953,35 @@ public class FclControllerView extends FrameLayout {
         if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) {
             action |= (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
         }
-        MotionEvent copy = MotionEvent.obtain(
-                ev.getDownTime(), ev.getEventTime(), action, count, props, coords,
-                ev.getMetaState(), ev.getButtonState(), ev.getXPrecision(), ev.getYPrecision(),
-                ev.getDeviceId(), ev.getEdgeFlags(), ev.getSource(), ev.getFlags());
+        long downTime = surfaceDownTime > 0L ? surfaceDownTime : ev.getDownTime();
+
+        MotionEvent copy;
+        if (count == ev.getPointerCount()
+                && action == ev.getAction()
+                && downTime == ev.getDownTime()) {
+            // Preserve classification, history, and native event metadata when all
+            // pointers belong to the desktop surface without action/downTime rewrite.
+            copy = MotionEvent.obtain(ev);
+        } else {
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+            int out = 0;
+            for (int i = 0; i < ev.getPointerCount(); i++) {
+                int pid = ev.getPointerId(i);
+                if (!surfacePointers.containsKey(pid)) continue;
+                MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+                MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+                ev.getPointerProperties(i, p);
+                ev.getPointerCoords(i, c);
+                props[out] = p;
+                coords[out] = c;
+                out++;
+            }
+            copy = MotionEvent.obtain(
+                    downTime, ev.getEventTime(), action, count, props, coords,
+                    ev.getMetaState(), ev.getButtonState(), ev.getXPrecision(), ev.getYPrecision(),
+                    ev.getDeviceId(), ev.getEdgeFlags(), ev.getSource(), ev.getFlags());
+        }
         try {
             surfaceForwarder.onSurfaceTouch(copy);
         } finally {
@@ -1021,30 +1282,92 @@ public class FclControllerView extends FrameLayout {
         return dialog;
     }
 
-    private void showOverlayDialog(Dialog dialog) {
-        openEditorDialogCount++;
-        if (openEditorDialogCount == 1 && bridge != null) {
+    private boolean hasOpenOverlayDialog() {
+        boolean hadAny = !openEditorDialogs.isEmpty();
+        if (exitEditDialog != null) {
+            if (exitEditDialog.isShowing()) {
+                return true;
+            }
+            exitEditDialog.setOnDismissListener(null);
+            exitEditDialog = null;
+        }
+        for (int i = openEditorDialogs.size() - 1; i >= 0; i--) {
+            Dialog d = openEditorDialogs.get(i);
+            if (d != null && d.isShowing()) {
+                return true;
+            }
+            if (d != null) {
+                d.setOnDismissListener(null);
+            }
+            openEditorDialogs.remove(i);
+        }
+        if (hadAny && openEditorDialogs.isEmpty() && bridge != null) {
+            bridge.setEditorDialogOpen(false);
+        }
+        return false;
+    }
+
+    public void dismissEditorDialogs() {
+        boolean hadDialogs = !openEditorDialogs.isEmpty() || exitEditDialog != null;
+        if (!hadDialogs) return;
+        List<Dialog> snapshot = new ArrayList<>(openEditorDialogs);
+        if (exitEditDialog != null && !snapshot.contains(exitEditDialog)) {
+            snapshot.add(exitEditDialog);
+        }
+        openEditorDialogs.clear();
+        exitEditDialog = null;
+        for (int i = snapshot.size() - 1; i >= 0; i--) {
+            Dialog dialog = snapshot.get(i);
+            try {
+                dialog.setOnDismissListener(null);
+                if (dialog.isShowing()) {
+                    dialog.dismiss();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (bridge != null) {
+            bridge.setEditorDialogOpen(false);
+        }
+    }
+
+    private boolean showOverlayDialog(Dialog dialog) {
+        if (!isAttachedToWindow()) return false;
+        if (!openEditorDialogs.contains(dialog)) {
+            openEditorDialogs.add(dialog);
+        }
+        if (openEditorDialogs.size() == 1 && bridge != null) {
             bridge.setEditorDialogOpen(true);
         }
         dialog.setOnDismissListener(d -> {
-            openEditorDialogCount = Math.max(0, openEditorDialogCount - 1);
-            if (openEditorDialogCount == 0 && bridge != null) {
+            d.setOnDismissListener(null);
+            if (exitEditDialog == d) {
+                exitEditDialog = null;
+            }
+            boolean removed = openEditorDialogs.remove(d);
+            if (removed && openEditorDialogs.isEmpty() && bridge != null) {
                 bridge.setEditorDialogOpen(false);
             }
         });
         try {
             dialog.show();
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "showOverlayDialog failed", e);
-            openEditorDialogCount = Math.max(0, openEditorDialogCount - 1);
-            if (openEditorDialogCount == 0 && bridge != null) {
+            dialog.setOnDismissListener(null);
+            if (exitEditDialog == dialog) {
+                exitEditDialog = null;
+            }
+            boolean removed = openEditorDialogs.remove(dialog);
+            if (removed && openEditorDialogs.isEmpty() && bridge != null) {
                 bridge.setEditorDialogOpen(false);
             }
+            return false;
         }
     }
 
     public void promptExitEditMode() {
-        if (!editMode) return;
+        if (!canPromptExitEditMode(editMode, isAttachedToWindow(), hasOpenOverlayDialog())) return;
         LinearLayout card = createEditorCard("保存修改？", "退出编辑模式前，请处理尚未保存的位置调整");
 
         TextView desc = new TextView(getContext());
@@ -1088,7 +1411,13 @@ public class FclControllerView extends FrameLayout {
             dialog.dismiss();
             saveEdit();
         });
-        showOverlayDialog(dialog);
+        exitEditDialog = dialog;
+        if (!showOverlayDialog(dialog)) {
+            dialog.setOnDismissListener(null);
+            if (exitEditDialog == dialog) {
+                exitEditDialog = null;
+            }
+        }
     }
 
     private void openKeycodePicker(List<Integer> targetCodes, Runnable onApplied) {
@@ -1347,6 +1676,10 @@ public class FclControllerView extends FrameLayout {
         private boolean pointerFollowActive = false;
         private float downX;
         private float downY;
+        private float downParentX;
+        private float downParentY;
+        private float lastParentX;
+        private float lastParentY;
         private long downTime;
         private int clickCount = 0;
         private long firstClickTime = 0L;
@@ -1376,9 +1709,18 @@ public class FclControllerView extends FrameLayout {
                     ? data.text.split("\n", -1) : null;
             this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
             this.longPressRunnable = () -> {
+                Integer heldPointerId = controlPointers.get(this);
+                if (getVisibility() != VISIBLE || (surfaceForwarder != null && heldPointerId == null)) {
+                    return;
+                }
                 longPressFired = true;
                 boolean wasPressed = pressed;
                 trigger(this.data.longPressEvent, true, false, EVENT_LONG_PRESS);
+                if (!isControlStillHoldingPointer(heldPointerId, controlPointers.get(this),
+                        getVisibility() == VISIBLE)) {
+                    handler.removeCallbacks(longPressRunnable);
+                    return;
+                }
                 if (this.data.longPressEvent != null && this.data.longPressEvent.autoKeep
                         && !keepActive[EVENT_LONG_PRESS]) {
                     pressed = anyKeepActive();
@@ -1563,12 +1905,23 @@ public class FclControllerView extends FrameLayout {
                 case MotionEvent.ACTION_DOWN: {
                     downX = ev.getX();
                     downY = ev.getY();
+                    downParentX = getX() + downX;
+                    downParentY = getY() + downY;
+                    lastParentX = downParentX;
+                    lastParentY = downParentY;
                     downTime = System.currentTimeMillis();
                     moved = false;
                     longPressFired = false;
                     pointerFollowActive = false;
                     boolean wasPressed = pressed;
+                    Integer heldPointerId = controlPointers.get(this);
+                    handler.removeCallbacks(longPressRunnable);
                     trigger(data.pressEvent, true, false, EVENT_PRESS);
+                    if (!isControlStillHoldingPointer(heldPointerId, controlPointers.get(this),
+                            getVisibility() == VISIBLE)) {
+                        handler.removeCallbacks(longPressRunnable);
+                        return true;
+                    }
                     pressed = true;
                     if (data.pressEvent != null && data.pressEvent.autoKeep && !keepActive[EVENT_PRESS]) {
                         pressed = anyKeepActive();
@@ -1580,29 +1933,36 @@ public class FclControllerView extends FrameLayout {
                     return true;
                 }
                 case MotionEvent.ACTION_MOVE: {
-                    float dx = ev.getX() - downX;
-                    float dy = ev.getY() - downY;
+                    float curParentX = getX() + ev.getX();
+                    float curParentY = getY() + ev.getY();
+                    float totalDx = curParentX - downParentX;
+                    float totalDy = curParentY - downParentY;
                     if (!pointerFollowActive
-                            && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
+                            && (Math.abs(totalDx) > touchSlop || Math.abs(totalDy) > touchSlop)) {
                         pointerFollowActive = true;
                         moved = true;
                         handler.removeCallbacks(longPressRunnable);
-                        downX = ev.getX();
-                        downY = ev.getY();
+                        // Reset baseline at the touchSlop boundary so neither mouseMove
+                        // nor movable jumps on the first drag frame.
+                        lastParentX = curParentX;
+                        lastParentY = curParentY;
                     }
-                    if (pointerFollowActive && (data.pointerFollow || data.dragMoveMouse)) {
-                        if (bridge != null) {
-                            bridge.mouseMove((ev.getX() - downX) * mouseSensitivity,
-                                    (ev.getY() - downY) * mouseSensitivity);
+                    if (pointerFollowActive) {
+                        float stepDx = curParentX - lastParentX;
+                        float stepDy = curParentY - lastParentY;
+                        if ((data.pointerFollow || data.dragMoveMouse)
+                                && (stepDx != 0f || stepDy != 0f) && bridge != null) {
+                            bridge.mouseMove(stepDx * mouseSensitivity,
+                                    stepDy * mouseSensitivity);
                         }
-                        downX = ev.getX();
-                        downY = ev.getY();
-                    }
-                    if (data.movable) {
-                        float nx = clamp(getX() + dx, 0f, Math.max(0, getParentWidth() - getWidth()));
-                        float ny = clamp(getY() + dy, 0f, Math.max(0, getParentHeight() - getHeight()));
-                        setX(nx);
-                        setY(ny);
+                        if (data.movable && (stepDx != 0f || stepDy != 0f)) {
+                            float nx = clamp(getX() + stepDx, 0f, Math.max(0, getParentWidth() - getWidth()));
+                            float ny = clamp(getY() + stepDy, 0f, Math.max(0, getParentHeight() - getHeight()));
+                            setX(nx);
+                            setY(ny);
+                        }
+                        lastParentX = curParentX;
+                        lastParentY = curParentY;
                     }
                     return true;
                 }
@@ -1669,7 +2029,7 @@ public class FclControllerView extends FrameLayout {
                         int xp = pw > getWidth() ? Math.round(getX() * 1000f / (pw - getWidth())) : 0;
                         int yp = ph > getHeight() ? Math.round(getY() * 1000f / (ph - getHeight())) : 0;
                         setPendingPosition(data.id, xp, yp);
-                    } else {
+                    } else if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
                         openPropertyDialog();
                     }
                     return true;
@@ -2437,7 +2797,7 @@ public class FclControllerView extends FrameLayout {
                         int xp = pw > getWidth() ? Math.round(getX() * 1000f / (pw - getWidth())) : 0;
                         int yp = ph > getHeight() ? Math.round(getY() * 1000f / (ph - getHeight())) : 0;
                         setPendingPosition(data.id, xp, yp);
-                    } else {
+                    } else if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
                         openDirectionDialog();
                     }
                     return true;
