@@ -213,6 +213,9 @@ public class MainActivity extends Activity
     private float surfaceOffsetX = 0f;
     private float surfaceOffsetY = 0f;
     private float surfaceScale = 1f;
+    // Display-only IME lift (see ImeLiftPolicy): the layout/buffer stay full size.
+    private float imeLift = 1f;
+    private float imeLiftPivotX = 0f;   // root coordinates; the pivot's Y is 0
     // System soft-keyboard bridge: hidden input, text forwarding and toggle.
     private SystemIME systemIme;
     private int mImeBottom = 0;   // last IME bottom inset
@@ -680,6 +683,7 @@ public class MainActivity extends Activity
             stopNativePipeline();
             mRoot.addView(extendedDesktopView, 1,
                     new FrameLayout.LayoutParams((FrameLayout.LayoutParams) surfaceView.getLayoutParams()));
+            applyImeLift(extendedDesktopView);
             // Starting from Settings also works before the local window has drawn.
             android.graphics.Rect bounds = getWindowManager().getCurrentWindowMetrics().getBounds();
             int width = viewWidth > 0 ? viewWidth : bounds.width();
@@ -1452,6 +1456,8 @@ public class MainActivity extends Activity
             Log.d("VirtualKeyboard", "root layout changed: " + newW + "x" + newH
                     + " (was " + oldW + "x" + oldH + ")");
             if (newW != oldW || newH != oldH) {
+                // Recompute letterbox offsets from the new root size before the pivot.
+                relayout();
                 if (virtualKeyboardView != null
                         && virtualKeyboardView.getVisibility() == View.VISIBLE) {
                     positionVirtualKeyboard();
@@ -2491,6 +2497,9 @@ public class MainActivity extends Activity
         if (!Float.isFinite(dx) || !Float.isFinite(dy)
                 || (dx == 0f && dy == 0f))
             return;
+        // Relative input is in physical pixels; the lifted desktop shows them scaled.
+        dx /= imeLift;
+        dy /= imeLift;
         if (projecting()) {
             projection.movePointer(dx, dy);
             return;
@@ -3219,10 +3228,12 @@ public class MainActivity extends Activity
     }
 
     // Recompute the surface bottom margin from the current IME inset.
-    // Floating mode: the soft keyboard overlays the display, so the surface
-    // keeps its full size (target 0). Default mode: shrink it above the IME.
+    // Layout is always full size; default mode lifts the desktop above the IME
+    // with a display transform, floating mode leaves the keyboard overlaying it.
     private void relayout() {
-        int target = mKeyboardFloating ? 0 : mImeBottom;
+        // The IME never changes the real layout (that would resize the Surface and
+        // reconnect native); a lifted desktop is a display transform, applyImeLift().
+        int target = 0;
 
         FrameLayout.LayoutParams lp =
             (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
@@ -3241,7 +3252,65 @@ public class MainActivity extends Activity
             lp.bottomMargin = target;
             adjustSurfaceViewLayout(lp);
         }
-        
+        applyImeLift();
+    }
+
+    /** Scale the whole (letterboxed) desktop above the IME, pivoting on the top centre. */
+    private void applyImeLift() {
+        int w = mRoot != null ? mRoot.getWidth() : 0;
+        int h = mRoot != null ? mRoot.getHeight() : 0;
+        imeLift = w > 0 ? ImeLiftPolicy.scale(h, mImeBottom, mKeyboardFloating,
+                projectionRequested()) : 1f;
+        imeLiftPivotX = w / 2f;
+        applyImeLift(surfaceView);
+        applyImeLift(extendedDesktopView);
+    }
+
+    private void applyImeLift(View v) {
+        if (v == null)
+            return;
+        v.setPivotX(imeLiftPivotX - pointerOriginX());
+        v.setPivotY(-pointerOriginY());
+        v.setScaleX(imeLift);
+        v.setScaleY(imeLift);
+    }
+
+    // Absolute input arrives at the root (Activity/root dispatch, no view listeners),
+    // so x/y are untransformed root coordinates: unlift them exactly once, here, with
+    // the same root-space pivot applyImeLift(View) converts to view-local. Callers must
+    // pass raw event coordinates, never pointerX/Y (already unlifted). Relative deltas
+    // are handled separately (movePointerBy). Clamp to the desktop rect (not root) so
+    // taps beside/below the shrunken desktop and letterbox bars stay in range.
+    private float unliftX(float x) {
+        if (imeLift == 1f)
+            return x;
+        float o = pointerOriginX();
+        return Math.max(o, Math.min(ImeLiftPolicy.unmap(x, imeLiftPivotX, imeLift),
+                o + pointerViewWidth()));
+    }
+
+    private float unliftY(float y) {
+        if (imeLift == 1f)
+            return y;
+        float o = pointerOriginY();
+        return Math.max(o, Math.min(ImeLiftPolicy.unmap(y, 0f, imeLift),
+                o + pointerViewHeight()));
+    }
+
+    /** Pure IME-lift rules: uniform scale about the root's top centre; floating/projection = none. */
+    static final class ImeLiftPolicy {
+        static final float MIN_SCALE = 0.25f;
+
+        static float scale(int parentH, int imeBottom, boolean floating, boolean projection) {
+            if (floating || projection || parentH <= 0 || imeBottom <= 0 || imeBottom >= parentH)
+                return 1f;
+            return Math.max(MIN_SCALE, (float) (parentH - imeBottom) / parentH);
+        }
+
+        /** Inverse of the display scale about `pivot`: lifted coordinate -> layout coordinate. */
+        static float unmap(float v, float pivot, float scale) {
+            return scale > 0f && scale != 1f ? pivot + (v - pivot) / scale : v;
+        }
     }
 
     private void layoutDesktopSurface(FrameLayout.LayoutParams params) {
@@ -3876,19 +3945,19 @@ public class MainActivity extends Activity
                             (float)customScreenWidth / viewWidth : 1.0f;
                     float scaleY = (customScreenHeight > 0 && viewHeight > 0) ? 
                             (float)customScreenHeight / viewHeight : 1.0f;
-                    nativeX = event.getX() * scaleX;
-                    nativeY = event.getY() * scaleY;
+                    nativeX = unliftX(event.getX()) * scaleX;
+                    nativeY = unliftY(event.getY()) * scaleY;
                 } else {
-                    nativeX = (event.getX() - surfaceOffsetX) / surfaceScale;
-                    nativeY = (event.getY() - surfaceOffsetY) / surfaceScale;
+                    nativeX = (unliftX(event.getX()) - surfaceOffsetX) / surfaceScale;
+                    nativeY = (unliftY(event.getY()) - surfaceOffsetY) / surfaceScale;
                 }
         
-                pointerX = event.getX();
-                pointerY = event.getY();
+                pointerX = unliftX(event.getX());
+                pointerY = unliftY(event.getY());
                 ensurePointerPosition();
                 mNative.sendMouseMotion(nativeX, nativeY,
-                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_X),
-                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y));
+                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_X) / imeLift,
+                                      event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y) / imeLift);
                 return true;
             }
             if (action == MotionEvent.ACTION_SCROLL) {
@@ -4574,6 +4643,8 @@ public class MainActivity extends Activity
         extendedMouse.reset();
         float dx = 0f;
         float dy = 0f;
+        float ex = unliftX(event.getX());
+        float ey = unliftY(event.getY());
         
         float nativeX, nativeY;
         if (autoStretch) {
@@ -4581,25 +4652,25 @@ public class MainActivity extends Activity
                        (float)customScreenWidth / viewWidth : 1.0f;
             float scaleY = (customScreenHeight > 0 && viewHeight > 0) ? 
                        (float)customScreenHeight / viewHeight : 1.0f;
-            nativeX = event.getX() * scaleX;
-            nativeY = event.getY() * scaleY;
+            nativeX = ex * scaleX;
+            nativeY = ey * scaleY;
             if (event.getHistorySize() > 0) {
                 int last = event.getHistorySize() - 1;
-                dx = (event.getX() - event.getHistoricalX(0, last))*scaleX;
-                dy = (event.getY() - event.getHistoricalY(0, last))*scaleY;
+                dx = (ex - unliftX(event.getHistoricalX(0, last)))*scaleX;
+                dy = (ey - unliftY(event.getHistoricalY(0, last)))*scaleY;
             }
         } else {
-            nativeX = (event.getX() - surfaceOffsetX) / surfaceScale;
-            nativeY = (event.getY() - surfaceOffsetY) / surfaceScale;
+            nativeX = (ex - surfaceOffsetX) / surfaceScale;
+            nativeY = (ey - surfaceOffsetY) / surfaceScale;
             if (event.getHistorySize() > 0) {
                 int last = event.getHistorySize() - 1;
-                dx = (event.getX() - event.getHistoricalX(0, last)) / surfaceScale;
-                dy = (event.getY() - event.getHistoricalY(0, last)) / surfaceScale;
+                dx = (ex - unliftX(event.getHistoricalX(0, last))) / surfaceScale;
+                dy = (ey - unliftY(event.getHistoricalY(0, last))) / surfaceScale;
             }
         }
-        if (Float.isFinite(event.getX()) && Float.isFinite(event.getY())) {
-            pointerX = event.getX();
-            pointerY = event.getY();
+        if (Float.isFinite(ex) && Float.isFinite(ey)) {
+            pointerX = ex;
+            pointerY = ey;
             ensurePointerPosition();
         }
         mNative.sendMouseMotion(nativeX, nativeY, dx, dy);
@@ -4668,6 +4739,8 @@ public class MainActivity extends Activity
     }
     
     private float[] convertToNativeCoords(float x, float y) {
+        x = unliftX(x);
+        y = unliftY(y);
         if (autoStretch) {
             float scaleX = (customScreenWidth > 0 && viewWidth > 0) ? 
                            (float)customScreenWidth / viewWidth : 1.0f;
