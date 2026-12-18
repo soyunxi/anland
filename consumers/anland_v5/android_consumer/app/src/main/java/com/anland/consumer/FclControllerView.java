@@ -1378,6 +1378,25 @@ public class FclControllerView extends FrameLayout {
         }
     }
 
+    static boolean untrackOverlayDialog(List<?> openDialogs, Object dialog) {
+        if (openDialogs == null || dialog == null) {
+            return false;
+        }
+        boolean removed = openDialogs.remove(dialog);
+        return removed && openDialogs.isEmpty();
+    }
+
+    private void cleanupOverlayDialog(Dialog dialog) {
+        if (dialog == null) return;
+        dialog.setOnDismissListener(null);
+        if (exitEditDialog == dialog) {
+            exitEditDialog = null;
+        }
+        if (untrackOverlayDialog(openEditorDialogs, dialog) && bridge != null) {
+            bridge.setEditorDialogOpen(false);
+        }
+    }
+
     private boolean showOverlayDialog(Dialog dialog) {
         if (!isAttachedToWindow()) return false;
         if (!openEditorDialogs.contains(dialog)) {
@@ -1386,29 +1405,13 @@ public class FclControllerView extends FrameLayout {
         if (openEditorDialogs.size() == 1 && bridge != null) {
             bridge.setEditorDialogOpen(true);
         }
-        dialog.setOnDismissListener(d -> {
-            d.setOnDismissListener(null);
-            if (exitEditDialog == d) {
-                exitEditDialog = null;
-            }
-            boolean removed = openEditorDialogs.remove(d);
-            if (removed && openEditorDialogs.isEmpty() && bridge != null) {
-                bridge.setEditorDialogOpen(false);
-            }
-        });
+        dialog.setOnDismissListener(ignored -> cleanupOverlayDialog(dialog));
         try {
             dialog.show();
             return true;
         } catch (Exception e) {
             Log.e(TAG, "showOverlayDialog failed", e);
-            dialog.setOnDismissListener(null);
-            if (exitEditDialog == dialog) {
-                exitEditDialog = null;
-            }
-            boolean removed = openEditorDialogs.remove(dialog);
-            if (removed && openEditorDialogs.isEmpty() && bridge != null) {
-                bridge.setEditorDialogOpen(false);
-            }
+            cleanupOverlayDialog(dialog);
             return false;
         }
     }

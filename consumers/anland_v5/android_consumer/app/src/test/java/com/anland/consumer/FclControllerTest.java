@@ -10,6 +10,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -259,5 +261,31 @@ public class FclControllerTest {
                 MainActivity.resolveBackAction(false, false, false, true));
         assertEquals(MainActivity.BACK_ACTION_NONE,
                 MainActivity.resolveBackAction(false, false, false, false));
+    }
+
+    @Test
+    public void overlayDialogUntrackingNotifiesCloseOnlyWhenLastTrackedDialogRemoved() {
+        List<Object> openDialogs = new ArrayList<>();
+        Object first = new Object();
+        Object second = new Object();
+        openDialogs.add(first);
+        openDialogs.add(second);
+
+        // Removing an untracked or null dialog must not report all dialogs closed
+        assertFalse(FclControllerView.untrackOverlayDialog(openDialogs, null));
+        assertFalse(FclControllerView.untrackOverlayDialog(openDialogs, new Object()));
+        assertFalse(FclControllerView.untrackOverlayDialog(null, first));
+        assertEquals(2, openDialogs.size());
+
+        // Removing one of two dialogs keeps the overlay dialog state open
+        assertFalse(FclControllerView.untrackOverlayDialog(openDialogs, second));
+        assertEquals(1, openDialogs.size());
+
+        // Removing the final dialog signals that no overlay dialogs remain open
+        assertTrue(FclControllerView.untrackOverlayDialog(openDialogs, first));
+        assertTrue(openDialogs.isEmpty());
+
+        // Duplicate dismiss after removal is a no-op
+        assertFalse(FclControllerView.untrackOverlayDialog(openDialogs, first));
     }
 }
