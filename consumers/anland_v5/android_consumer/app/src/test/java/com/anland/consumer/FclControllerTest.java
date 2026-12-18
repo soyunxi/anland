@@ -190,4 +190,74 @@ public class FclControllerTest {
         assertTrue(MainActivity.shouldShowFclOverlay(true, false, false, true, true, true));
         assertFalse(MainActivity.shouldShowFclOverlay(true, false, false, false, false, true));
     }
+
+    @Test
+    public void mixedNonTouchEventCancelsTrackedPointersWhilePreservingPureNonTouchRouting() {
+        assertFalse(FclControllerView.isNonTouchscreenToolTypes(
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_FINGER));
+        assertTrue(FclControllerView.isNonTouchscreenToolTypes(
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_STYLUS));
+        assertTrue(FclControllerView.isNonTouchscreenToolTypes(
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_ERASER));
+        assertTrue(FclControllerView.isNonTouchscreenToolTypes(
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_FINGER, MotionEvent.TOOL_TYPE_MOUSE));
+        assertTrue(FclControllerView.isNonTouchscreenToolTypes(
+                InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE));
+
+        // Active finger pointers must be cancelled on mixed/non-touch events instead of sticking
+        assertTrue(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_POINTER_DOWN, true, true));
+        assertTrue(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_MOVE, true, true));
+        assertTrue(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_CANCEL, true, true));
+
+        // Pure non-touchscreen events with no tracked pointers pass through untouched
+        assertFalse(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_DOWN, true, false));
+        assertFalse(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_MOVE, true, false));
+        assertFalse(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_CANCEL, true, false));
+        assertFalse(FclControllerView.shouldCancelTrackedOnNonTouch(
+                MotionEvent.ACTION_MOVE, false, true));
+    }
+
+    @Test
+    public void editRequestResetsOldEditWhileNormalResumePreservesEditAndDefersForceReload() {
+        // Explicit edit request ends the previous edit session before loading target
+        assertFalse(MainActivity.shouldPreserveFclEditSession(true, true));
+        assertFalse(MainActivity.shouldPreserveFclEditSession(true, false));
+        // Ordinary resume without an edit request preserves active editing
+        assertTrue(MainActivity.shouldPreserveFclEditSession(false, true));
+        assertFalse(MainActivity.shouldPreserveFclEditSession(false, false));
+
+        // forceReload during editing, immersive, or dim-lock is deferred via mFclReloadPending
+        assertTrue(MainActivity.shouldDeferFclReload(true, true, false, false));
+        assertTrue(MainActivity.shouldDeferFclReload(true, false, true, false));
+        assertTrue(MainActivity.shouldDeferFclReload(true, false, false, true));
+        assertFalse(MainActivity.shouldDeferFclReload(false, true, false, false));
+        assertFalse(MainActivity.shouldDeferFclReload(true, false, false, false));
+
+        // Once edit mode exits, the pending reload flag forces reload even for the same controller id
+        assertTrue(MainActivity.shouldReloadFclController(false, true, "00000000", "00000000"));
+    }
+
+    @Test
+    public void backActionPrioritizesEditModesBeforePointerCaptureAndOverlayToggle() {
+        assertEquals(MainActivity.BACK_ACTION_EXIT_FCL_EDIT,
+                MainActivity.resolveBackAction(true, true, true, true));
+        assertEquals(MainActivity.BACK_ACTION_EXIT_HUD_EDIT,
+                MainActivity.resolveBackAction(false, true, true, true));
+        assertEquals(MainActivity.BACK_ACTION_RELEASE_POINTER_CAPTURE,
+                MainActivity.resolveBackAction(false, false, true, true));
+        assertEquals(MainActivity.BACK_ACTION_TOGGLE_FCL_OVERLAY,
+                MainActivity.resolveBackAction(false, false, false, true));
+        assertEquals(MainActivity.BACK_ACTION_NONE,
+                MainActivity.resolveBackAction(false, false, false, false));
+    }
 }

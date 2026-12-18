@@ -1420,6 +1420,12 @@ public class MainActivity extends Activity
                     fclControllerView.releaseAll();
                 }
             }
+
+            @Override
+            public void onEditModeExited() {
+                mFclEditTarget = null;
+                applyFclPrefs(false);
+            }
         });
         // Reposition the virtual keyboard when the root layout size changes
         // (e.g. freeform / small-window mode resize).
@@ -1841,36 +1847,98 @@ public class MainActivity extends Activity
                 && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
     }
 
+    static final int BACK_ACTION_NONE = 0;
+    static final int BACK_ACTION_EXIT_FCL_EDIT = 1;
+    static final int BACK_ACTION_EXIT_HUD_EDIT = 2;
+    static final int BACK_ACTION_RELEASE_POINTER_CAPTURE = 3;
+    static final int BACK_ACTION_TOGGLE_FCL_OVERLAY = 4;
+
+    static int resolveBackAction(boolean fclEditMode,
+                                 boolean hudEditMode,
+                                 boolean hasPointerCapture,
+                                 boolean canToggleFclOverlay) {
+        if (fclEditMode) {
+            return BACK_ACTION_EXIT_FCL_EDIT;
+        }
+        if (hudEditMode) {
+            return BACK_ACTION_EXIT_HUD_EDIT;
+        }
+        if (hasPointerCapture) {
+            return BACK_ACTION_RELEASE_POINTER_CAPTURE;
+        }
+        if (canToggleFclOverlay) {
+            return BACK_ACTION_TOGGLE_FCL_OVERLAY;
+        }
+        return BACK_ACTION_NONE;
+    }
+
+    private boolean canToggleFclOverlayOnBack() {
+        return isFclBottomMode() && !isFclAlwaysForeground()
+                && !immersiveActive && !projectionDimLocked();
+    }
+
+    private boolean dispatchLocalBackAction(KeyEvent event) {
+        int action = resolveBackAction(
+                fclControllerView != null && fclControllerView.isEditMode(),
+                mHudOverlay != null && mHudOverlay.isEditMode(),
+                mRoot != null && mRoot.hasPointerCapture(),
+                canToggleFclOverlayOnBack());
+        switch (action) {
+            case BACK_ACTION_EXIT_FCL_EDIT:
+                trackFclBack(event);
+                fclControllerView.promptExitEditMode();
+                return true;
+            case BACK_ACTION_EXIT_HUD_EDIT:
+                trackFclBack(event);
+                mHudOverlay.requestExit();
+                return true;
+            case BACK_ACTION_RELEASE_POINTER_CAPTURE:
+                releasePointerCapture(true);
+                trackPointerCaptureBack(event);
+                showPointerCaptureReleasedToast();
+                return true;
+            case BACK_ACTION_TOGGLE_FCL_OVERLAY:
+                trackFclBack(event);
+                toggleFclControllerOverlay();
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /**
-     * Release capture for a non-mouse Android Back key and consume exactly the
-     * matching DOWN/UP pair. Shared by the normal Activity and accessibility-key
-     * paths so the setting behaves identically with interception enabled.
+     * Handle a non-mouse Android Back key in unified priority order (edit mode
+     * before pointer capture release, then FCL overlay toggle) and consume
+     * exactly the matching DOWN/UP pair. Shared by the normal Activity and
+     * accessibility-key paths so interception behaves identically.
      */
-    private boolean handlePointerCaptureBackKey(KeyEvent event) {
+    private boolean handleLocalBackKey(KeyEvent event) {
         if (event.getKeyCode() != KeyEvent.KEYCODE_BACK || isMouseKeyEvent(event)
                 || isKeyboardBackKey(event))
             return false;
 
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             if (event.getRepeatCount() > 0)
-                return matchesTrackedPointerCaptureBack(event);
+                return matchesTrackedFclBack(event) || matchesTrackedPointerCaptureBack(event);
 
             // A fresh DOWN invalidates any pending state left by an OEM that did
             // not deliver the previous UP.
+            clearFclBackTracking();
             clearPointerCaptureBackTracking();
-            if (mRoot != null && mRoot.hasPointerCapture()) {
-                releasePointerCapture(true);
-                trackPointerCaptureBack(event);
-                showPointerCaptureReleasedToast();
-                return true;
-            }
-            return false;
+            return dispatchLocalBackAction(event);
         }
 
-        if (event.getAction() == KeyEvent.ACTION_UP
-                && matchesTrackedPointerCaptureBack(event)) {
-            clearPointerCaptureBackTracking();
-            return true;
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean consumed = false;
+            if (matchesTrackedFclBack(event)) {
+                clearFclBackTracking();
+                consumed = true;
+            }
+            if (matchesTrackedPointerCaptureBack(event)) {
+                clearPointerCaptureBackTracking();
+                consumed = true;
+            }
+            return consumed;
         }
         return false;
     }
@@ -2602,6 +2670,7 @@ public class MainActivity extends Activity
             fclControllerView.releaseAll();
         }
         clearFclBackTracking();
+        clearPointerCaptureBackTracking();
         releaseAllForwardedKeys();
         releaseScreenTouches();
         releasePointerCapture(false);
@@ -2890,6 +2959,15 @@ public class MainActivity extends Activity
                 || !currentControllerId.equals(targetControllerId);
     }
 
+    static boolean shouldDeferFclReload(boolean forceReload, boolean editMode,
+                                        boolean immersiveActive, boolean dimLocked) {
+        return forceReload && (editMode || immersiveActive || dimLocked);
+    }
+
+    static boolean shouldPreserveFclEditSession(boolean editRequested, boolean currentlyEditing) {
+        return !editRequested && currentlyEditing;
+    }
+
     static boolean shouldConsumeFclEditRequest(boolean editRequested, boolean fclBottomMode,
                                                boolean immersiveActive, boolean dimLocked) {
         return editRequested && (!fclBottomMode || (!immersiveActive && !dimLocked));
@@ -2930,7 +3008,7 @@ public class MainActivity extends Activity
             return;
         }
         if (immersiveActive || dimLocked) {
-            if (forceReload) {
+            if (shouldDeferFclReload(forceReload, false, immersiveActive, dimLocked)) {
                 mFclReloadPending = true;
             }
             hideFclController();
@@ -2942,7 +3020,7 @@ public class MainActivity extends Activity
             String targetId = (editTarget != null && !editTarget.isEmpty())
                     ? editTarget : fclControllerId();
             mFclEditTarget = targetId;
-            fclControllerView.dismissEditorDialogs();
+            fclControllerView.setEditMode(false);
             loadFclController(targetId);
             if (!fclControllerView.hasController()) {
                 mFclEditTarget = null;
@@ -2955,7 +3033,10 @@ public class MainActivity extends Activity
             return;
         }
 
-        if (fclControllerView.isEditMode()) {
+        if (shouldPreserveFclEditSession(false, fclControllerView.isEditMode())) {
+            if (shouldDeferFclReload(forceReload, true, false, false)) {
+                mFclReloadPending = true;
+            }
             FclController current = fclControllerView.getController();
             String activeEditId = (mFclEditTarget != null && !mFclEditTarget.isEmpty())
                     ? mFclEditTarget
@@ -3041,37 +3122,6 @@ public class MainActivity extends Activity
                 && (mFclBackWildcard
                     || (mFclBackDeviceId == event.getDeviceId()
                         && mFclBackDownTime == event.getDownTime()));
-    }
-
-    private boolean handleFclBackKey(KeyEvent event) {
-        if (event.getKeyCode() != KeyEvent.KEYCODE_BACK
-                || isMouseKeyEvent(event) || isKeyboardBackKey(event)) {
-            return false;
-        }
-        if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            if (event.getRepeatCount() > 0) {
-                return matchesTrackedFclBack(event);
-            }
-            clearFclBackTracking();
-            if (fclControllerView != null && fclControllerView.isEditMode()) {
-                trackFclBack(event);
-                fclControllerView.promptExitEditMode();
-                return true;
-            }
-            if (isFclBottomMode() && !isFclAlwaysForeground()
-                    && !immersiveActive && !projectionDimLocked()
-                    && (mHudOverlay == null || !mHudOverlay.isEditMode())) {
-                trackFclBack(event);
-                toggleFclControllerOverlay();
-                return true;
-            }
-            return false;
-        }
-        if (event.getAction() == KeyEvent.ACTION_UP && matchesTrackedFclBack(event)) {
-            clearFclBackTracking();
-            return true;
-        }
-        return false;
     }
 
     private void toggleFclControllerOverlay() {
@@ -3817,13 +3867,11 @@ public class MainActivity extends Activity
                 && (controller.supportsSource(InputDevice.SOURCE_GAMEPAD)
                     || controller.supportsSource(InputDevice.SOURCE_JOYSTICK)))
             return true; // Desktop reads evdev; queued Android buttons must not become keys.
-        if (handlePointerCaptureBackKey(event))
-            return true;
         // Mouse Back is already forwarded as BTN_SIDE from the MotionEvent path.
         // Swallow Android's duplicate KEYCODE_BACK so it does not release capture.
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && isMouseKeyEvent(event))
             return true;
-        if (handleFclBackKey(event))
+        if (handleLocalBackKey(event))
             return true;
         if (softShortcut && !projectionDimLocked()) {
             toggleSoftKeyboard(event);
@@ -3863,28 +3911,11 @@ public class MainActivity extends Activity
             projection.setDimLocked(false);
             return;
         }
-        if (fclControllerView != null && fclControllerView.isEditMode()) {
-            trackFclBack(null);
-            fclControllerView.promptExitEditMode();
-            return;
-        }
-        if (mHudOverlay != null && mHudOverlay.isEditMode()) {
-            mHudOverlay.requestExit();
-            return;
-        }
-        if (mRoot != null && mRoot.hasPointerCapture()) {
-            releasePointerCapture(true);
-            // There is no KeyEvent on this OEM path. Use a wildcard so a trailing
-            // Back UP, if one still arrives, is consumed; a fresh DOWN clears it.
-            trackPointerCaptureBack(null);
-            showPointerCaptureReleasedToast();
-            return;
-        }
-        if (isFclBottomMode() && !isFclAlwaysForeground() && !immersiveActive) {
-            trackFclBack(null);
-            toggleFclControllerOverlay();
-            return;
-        }
+        // There is no KeyEvent on this OEM path. Use a wildcard so a trailing
+        // Back UP, if one still arrives, is consumed; a fresh DOWN clears it.
+        clearFclBackTracking();
+        clearPointerCaptureBackTracking();
+        dispatchLocalBackAction(null);
     }
 
     // Called from KeyInterceptor (accessibility service) to handle keys that

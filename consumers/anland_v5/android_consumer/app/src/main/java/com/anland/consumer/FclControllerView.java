@@ -138,6 +138,7 @@ public class FclControllerView extends FrameLayout {
         void openSettings();
         void selectController(String id);
         void setEditorDialogOpen(boolean open);
+        void onEditModeExited();
     }
 
     public interface SurfaceTouchForwarder {
@@ -252,38 +253,61 @@ public class FclControllerView extends FrameLayout {
         });
     }
 
+    private void finishEditMode() {
+        boolean wasEditing = editMode;
+        setEditMode(false);
+        if (wasEditing && bridge != null) {
+            bridge.onEditModeExited();
+        }
+    }
+
     public void saveEdit() {
         if (controller == null) {
-            setEditMode(false);
+            finishEditMode();
             return;
         }
         applyPendingPositionsToJson();
         controller.saveToFile(getContext());
         reloadController();
-        setEditMode(false);
+        finishEditMode();
     }
 
     public void savePositions() {
-        if (controller == null) return;
+        if (controller == null) {
+            finishEditMode();
+            return;
+        }
+        boolean wasEditing = editMode;
         savedPositions.putAll(pendingPositions);
         pendingPositions.clear();
         writePositions();
         setEditMode(false);
         rebuild();
+        if (wasEditing && bridge != null) {
+            bridge.onEditModeExited();
+        }
     }
 
     public void discardPositions() {
+        boolean wasEditing = editMode;
         pendingPositions.clear();
         setEditMode(false);
         rebuild();
+        if (wasEditing && bridge != null) {
+            bridge.onEditModeExited();
+        }
     }
 
     public void resetPositions() {
+        boolean wasEditing = editMode;
         savedPositions.clear();
         pendingPositions.clear();
         writePositions();
         setEditMode(false);
         rebuild();
+        if (wasEditing && bridge != null) {
+            bridge.onEditModeExited();
+        }
     }
 
     @Override
@@ -581,6 +605,18 @@ public class FclControllerView extends FrameLayout {
         return source != 0;
     }
 
+    static boolean isNonTouchscreenToolTypes(int source, int... toolTypes) {
+        if (toolTypes == null || toolTypes.length == 0) {
+            return isNonTouchscreenSource(source, MotionEvent.TOOL_TYPE_UNKNOWN);
+        }
+        for (int toolType : toolTypes) {
+            if (isNonTouchscreenSource(source, toolType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isNonTouchscreenEvent(MotionEvent ev) {
         int source = ev.getSource();
         int count = ev.getPointerCount();
@@ -597,6 +633,12 @@ public class FclControllerView extends FrameLayout {
 
     static boolean shouldHandleTouchEvent(int actionMasked, boolean nonTouchscreen) {
         return actionMasked == MotionEvent.ACTION_CANCEL || !nonTouchscreen;
+    }
+
+    static boolean shouldCancelTrackedOnNonTouch(int actionMasked,
+                                                 boolean nonTouchscreen,
+                                                 boolean hasTrackedPointers) {
+        return nonTouchscreen && hasTrackedPointers;
     }
 
     static boolean canUseCancelEventMetadata(boolean refreshCoordsFromEvent,
@@ -644,20 +686,25 @@ public class FclControllerView extends FrameLayout {
                 && surfaceForwarder != null) {
             int action = ev.getActionMasked();
             boolean nonTouch = isNonTouchscreenEvent(ev);
+            boolean hasActive = !controlPointers.isEmpty() || !surfacePointers.isEmpty();
             if (action == MotionEvent.ACTION_CANCEL) {
                 if (nonTouch) {
-                    boolean hadActive = !controlPointers.isEmpty() || !surfacePointers.isEmpty();
-                    cancelAllControlsAndSurface(ev);
-                    return hadActive;
+                    if (shouldCancelTrackedOnNonTouch(action, nonTouch, hasActive)) {
+                        cancelAllControlsAndSurface(ev);
+                    }
+                    return hasActive;
                 }
                 routeTouchEvent(ev);
                 return true;
             }
             if (!shouldHandleTouchEvent(action, nonTouch)) {
+                if (shouldCancelTrackedOnNonTouch(action, nonTouch, hasActive)) {
+                    cancelAllControlsAndSurface(ev);
+                }
                 return false;
             }
             if (action == MotionEvent.ACTION_DOWN && hitPassThrough(ev)) {
-                if (!controlPointers.isEmpty() || !surfacePointers.isEmpty()) {
+                if (hasActive) {
                     releaseAll();
                 }
                 return false;
