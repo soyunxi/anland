@@ -1339,8 +1339,6 @@ public class MainActivity extends Activity
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        DiagnosticFileLog.init(this);
         boolean softwareCompatRendering = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getBoolean(KEY_SOFTWARE_COMPAT_RENDERING, true);
         if (softwareCompatRendering) {
@@ -1351,6 +1349,8 @@ public class MainActivity extends Activity
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         }
+        super.onCreate(savedInstanceState);
+        DiagnosticFileLog.init(this);
 
         if (openExtendedDesktopFromLauncher(getIntent())) {
             finish();
