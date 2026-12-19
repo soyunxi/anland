@@ -46,12 +46,8 @@ static void diag_file_log(int level, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 #define DIAG_I(...) diag_file_log(ANDROID_LOG_INFO, __VA_ARGS__)
 #define DIAG_W(...) diag_file_log(ANDROID_LOG_WARN, __VA_ARGS__)
-#define DIAG_EARLY 5
-#define DIAG_PERIOD 300
 #define DIAG_WINDOW_NS (1000ULL * 1000ULL * 1000ULL)
-#define DIAG_GLOBAL_MAX_PER_SEC 20
-#define DIAG_INFO_GAP_NS (500ULL * 1000ULL * 1000ULL)
-#define DIAG_WARN_GAP_NS (1000ULL * 1000ULL * 1000ULL)
+#define DIAG_GLOBAL_MAX_PER_SEC 65535ULL
 #define DIAG_SLOW_NS (20ULL * 1000ULL * 1000ULL)
 
 #define MAX_COLLECT_BUFS 8
@@ -78,7 +74,7 @@ struct consumer_pacing {
 /* Cumulative counters per operation; relaxed atomics, diagnostics only.
  * Never reset across reconnects or pipeline restarts so totals stay monotonic. */
 struct diag_op {
-    atomic_ullong n, err, slow, last_warn_ns, last_info_ns;
+    atomic_ullong n, err, slow;
 };
 
 static void diag_op_init(struct diag_op *o)
@@ -86,8 +82,6 @@ static void diag_op_init(struct diag_op *o)
     atomic_init(&o->n, 0);
     atomic_init(&o->err, 0);
     atomic_init(&o->slow, 0);
-    atomic_init(&o->last_warn_ns, 0);
-    atomic_init(&o->last_info_ns, 0);
 }
 
 /* Saved JVM reference for event-thread JNI callbacks. Process-global (the JVM is);
@@ -139,7 +133,6 @@ struct consumer_state {
     struct consumer_pacing pacing;
     struct diag_op diag_dequeue, diag_queue, diag_cancel, diag_connect;
     atomic_ullong diag_pipeline_gen;
-    atomic_ullong diag_connect_size_last_ns;
     atomic_ullong diag_rate_state; /* packed (monotonic_sec << 16) | count_in_sec */
     atomic_ullong diag_suppressed;
 
@@ -449,19 +442,6 @@ static uint64_t monotonic_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-static bool diag_try_gap(atomic_ullong *last_ns_atom, uint64_t now_ns, uint64_t gap_ns)
-{
-    unsigned long long last = atomic_load_explicit(last_ns_atom, memory_order_relaxed);
-    for (;;) {
-        if (last && (now_ns < last || now_ns - last < gap_ns))
-            return false;
-        if (atomic_compare_exchange_weak_explicit(
-                last_ns_atom, &last, (unsigned long long)now_ns,
-                memory_order_relaxed, memory_order_relaxed))
-            return true;
-    }
-}
-
 /* Lock-free per-instance global ceiling across all native AnlandDiag logs so neither
  * hot-path ops nor reconnect storms can stall the Surface/render thread. */
 static bool diag_allow_global(struct consumer_state *s, uint64_t now_ns)
@@ -489,24 +469,15 @@ static bool diag_allow_global(struct consumer_state *s, uint64_t now_ns)
     }
 }
 
-/* 0 = skip, 1 = INFO sample (early, post-connect first frame, or periodic), 2 = WARN
- * (error, slow or notable). Totals stay cumulative; every emission passes diag_allow_global. */
+/* 0 = global limit reached, 1 = INFO, 2 = WARN (error, slow or notable). All events
+ * are gated at full rate with no periodic sampling; totals stay cumulative. */
 static int diag_gate(struct consumer_state *s, struct diag_op *o, bool bad,
-                     bool force_sample, uint64_t now_ns)
+                     uint64_t now_ns)
 {
-    const unsigned long long n = atomic_fetch_add_explicit(&o->n, 1, memory_order_relaxed) + 1;
-    if (bad) {
-        if (!diag_try_gap(&o->last_warn_ns, now_ns, DIAG_WARN_GAP_NS))
-            return 0;
-        return diag_allow_global(s, now_ns) ? 2 : 0;
-    }
-    const bool early = n <= DIAG_EARLY;
-    const bool periodic = n % DIAG_PERIOD == 0;
-    if (!force_sample && !early && !periodic)
+    atomic_fetch_add_explicit(&o->n, 1, memory_order_relaxed);
+    if (!diag_allow_global(s, now_ns))
         return 0;
-    if (!force_sample && !early && !diag_try_gap(&o->last_info_ns, now_ns, DIAG_INFO_GAP_NS))
-        return 0;
-    return diag_allow_global(s, now_ns) ? 1 : 0;
+    return bad ? 2 : 1;
 }
 
 /* Geometry values are copied by the caller while it still holds the buffer. */
@@ -521,7 +492,7 @@ static void diag_buffer_op(struct consumer_state *s, const char *op, struct diag
         atomic_fetch_add_explicit(&o->err, 1, memory_order_relaxed);
     if (slow)
         atomic_fetch_add_explicit(&o->slow, 1, memory_order_relaxed);
-    const int level = diag_gate(s, o, rc != 0 || slow || notable, first_frame, now);
+    const int level = diag_gate(s, o, rc != 0 || slow || notable, now);
     if (!level)
         return;
     const unsigned long long gen =
@@ -1460,8 +1431,7 @@ static int do_connect(struct consumer_state *s)
 
     {
         const uint64_t now = monotonic_now_ns();
-        if (diag_try_gap(&s->diag_connect_size_last_ns, now, DIAG_INFO_GAP_NS) &&
-            diag_allow_global(s, now)) {
+        if (diag_allow_global(s, now)) {
             DIAG_I("native connect-size t=%llu p=%d gen=%llu custom=%dx%d holder=%dx%d "
                    "window=%dx%d fmt=%d turns=%d retained=%d",
                    (unsigned long long)(now / 1000000ULL), s->is_primary,
@@ -1681,7 +1651,7 @@ static void *render_thread_func(void *arg)
                                             ? (now - connect_start_ns) / 1000ULL : 0;
                 if (rc < 0)
                     atomic_fetch_add_explicit(&s->diag_connect.err, 1, memory_order_relaxed);
-                const int level = diag_gate(s, &s->diag_connect, rc < 0, rc == 0, now);
+                const int level = diag_gate(s, &s->diag_connect, rc < 0, now);
                 if (level)
                     diag_file_log(
                         level == 2 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
@@ -1897,20 +1867,18 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved)
 static void stop_pipeline(JNIEnv *env, struct consumer_state *s)
 {
     const uint64_t now = monotonic_now_ns();
-    if (diag_allow_global(s, now)) {
-        DIAG_I("native stop t=%llu p=%d gen=%llu was_running=%d dq=%llu/%llu q=%llu/%llu "
-               "cancel=%llu/%llu sup=%llu (n/err)",
-               (unsigned long long)(now / 1000000ULL), s->is_primary,
-               atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed),
-               (int)atomic_load_explicit(&s->running, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_dequeue.n, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_dequeue.err, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_queue.n, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_queue.err, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_cancel.n, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_cancel.err, memory_order_relaxed),
-               atomic_load_explicit(&s->diag_suppressed, memory_order_relaxed));
-    }
+    DIAG_I("native stop t=%llu p=%d gen=%llu was_running=%d dq=%llu/%llu q=%llu/%llu "
+           "cancel=%llu/%llu sup=%llu (n/err)",
+           (unsigned long long)(now / 1000000ULL), s->is_primary,
+           atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed),
+           (int)atomic_load_explicit(&s->running, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_dequeue.n, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_dequeue.err, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_queue.n, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_queue.err, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_cancel.n, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_cancel.err, memory_order_relaxed),
+           atomic_load_explicit(&s->diag_suppressed, memory_order_relaxed));
     s->running = false;
     s->event_running = false;
     if (s->render_joinable) {
@@ -1982,7 +1950,6 @@ Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz, jboolean
     diag_op_init(&s->diag_cancel);
     diag_op_init(&s->diag_connect);
     atomic_init(&s->diag_pipeline_gen, 0);
-    atomic_init(&s->diag_connect_size_last_ns, 0);
     atomic_init(&s->diag_rate_state, 0);
     atomic_init(&s->diag_suppressed, 0);
     pthread_mutex_init(&s->window_lock, NULL);

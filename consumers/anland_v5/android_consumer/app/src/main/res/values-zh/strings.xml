@@ -9,7 +9,7 @@
     <string name="section_notification">设置通知</string>
     <string name="section_diagnostic_logs">诊断日志</string>
     <string name="diag_export_logs">导出诊断日志</string>
-    <string name="diag_export_hint">将当前轮转诊断日志合并导出为一个文本文件，无需存储权限。</string>
+    <string name="diag_export_hint">高频完整 Anland 诊断日志：常规轮转最多保留 16 个文件 × 4 MiB，崩溃恢复备份可能额外增加导出文件数量和总体积。以全速率记录 Anland 自身的 Java/原生事件，可能影响性能；仍不包含 Android 系统/驱动日志。将保留的日志合并导出为一个文本文件，无需存储权限。</string>
     <string name="diag_export_done">已导出诊断日志</string>
     <string name="diag_export_failed">无法导出诊断日志</string>
     <string name="software_compat_rendering_title">软件兼容窗口绘制</string>

@@ -10,7 +10,7 @@
     <string name="section_notification">Settings Notification</string>
     <string name="section_diagnostic_logs">Diagnostic Logs</string>
     <string name="diag_export_logs">Export diagnostic logs</string>
-    <string name="diag_export_hint">Merge the current rotating diagnostic log files into one text file. No storage permission is required.</string>
+    <string name="diag_export_hint">High-frequency complete Anland diagnostic log: normal rotation retains up to 16 files × 4 MiB, while crash-recovery backups may add more exported files and increase total size. It records Anland\'s own Java/native events at full rate and may affect performance; Android system and driver logs are still not included. Merges the retained files into one text file. No storage permission is required.</string>
     <string name="diag_export_done">Diagnostic logs exported</string>
     <string name="diag_export_failed">Could not export diagnostic logs</string>
     <string name="software_compat_rendering_title">Software-compatible window rendering</string>

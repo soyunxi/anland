@@ -55,9 +55,9 @@ public class MainActivity extends Activity
     private static final String TAG = "Anland";
     private static final String DIAG_TAG = "AnlandDiag";
     private static final long DIAG_LOG_WINDOW_MS = 1000L;
-    private static final int DIAG_MAX_LOGS_PER_WINDOW = 24;
-    private static final long DIAG_HZ_GAP_MS = 1000L;
-    private static final long DIAG_IME_GAP_MS = 250L;
+    private static final int DIAG_MAX_LOGS_PER_WINDOW = Integer.MAX_VALUE;
+    private static final long DIAG_HZ_GAP_MS = 0L;
+    private static final long DIAG_IME_GAP_MS = 0L;
     private static final String KEY_USE_HUD_OVERLAY = "use_hud_overlay";
     static final String KEY_SOFTWARE_COMPAT_RENDERING = "software_compat_rendering";
 

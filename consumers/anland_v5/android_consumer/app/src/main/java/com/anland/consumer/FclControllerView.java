@@ -60,13 +60,13 @@ import java.util.Random;
 public class FclControllerView extends FrameLayout {
     private static final String TAG = "FclControllerView";
     private static final String DIAG_TAG = "AnlandDiag";
-    private static final int DIAG_DRAW_PERIOD = 300;
+    private static final int DIAG_DRAW_PERIOD = 1;
     private static final long DIAG_LOG_WINDOW_MS = 1000L;
-    private static final int DIAG_DRAW_MAX_PER_WINDOW = 4;
-    private static final int DIAG_TOTAL_MAX_PER_WINDOW = 12;
-    private static final long DIAG_DRAW_INFO_GAP_MS = 1000L;
-    private static final long DIAG_WARN_GAP_MS = 1000L;
-    private static final long DIAG_LAYERS_GAP_MS = 500L;
+    private static final int DIAG_DRAW_MAX_PER_WINDOW = Integer.MAX_VALUE;
+    private static final int DIAG_TOTAL_MAX_PER_WINDOW = Integer.MAX_VALUE;
+    private static final long DIAG_DRAW_INFO_GAP_MS = 0L;
+    private static final long DIAG_WARN_GAP_MS = 0L;
+    private static final long DIAG_LAYERS_GAP_MS = 0L;
     private static final String PREFS_NAME = "anland_settings";
 
     private static void diagLogI(String msg) {
