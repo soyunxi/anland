@@ -53,6 +53,11 @@ import java.util.Collections;
 public class MainActivity extends Activity
         implements SurfaceHolder.Callback, SystemIME.Host, ImmersiveMode.Host {
     private static final String TAG = "Anland";
+    private static final String DIAG_TAG = "AnlandDiag";
+    private static final long DIAG_LOG_WINDOW_MS = 1000L;
+    private static final int DIAG_MAX_LOGS_PER_WINDOW = 24;
+    private static final long DIAG_HZ_GAP_MS = 1000L;
+    private static final long DIAG_IME_GAP_MS = 250L;
     private static final String KEY_USE_HUD_OVERLAY = "use_hud_overlay";
 
     private SurfaceView surfaceView;
@@ -365,6 +370,91 @@ public class MainActivity extends Activity
     // fixed frame, so the rotation has to be undone before its coordinates mean
     // anything on screen; reading it per contact would be wasteful.
     private int displayRotation = Surface.ROTATION_0;
+    private final Object diagRateLock = new Object();
+    private long diagWindowStartMs = -1L;
+    private int diagWindowLogs = 0;
+    private volatile long diagSuppressedLogs = 0L;
+    private long diagLastHzLogMs = -1L;
+    private long diagLastImeInsetLogMs = -1L;
+    private long diagLastImeLiftLogMs = -1L;
+    private int diagLastRotation = -1;
+    private float diagLastRefreshHz = -1f;
+    private boolean diagLastImeVisible = false;
+    private float diagLastImeLift = 1f;
+
+    private long diagAcquireLogTime() {
+        synchronized (diagRateLock) {
+            long now = SystemClock.uptimeMillis();
+            if (diagWindowStartMs < 0L || now - diagWindowStartMs >= DIAG_LOG_WINDOW_MS) {
+                diagWindowStartMs = now;
+                diagWindowLogs = 0;
+            }
+            if (diagWindowLogs >= DIAG_MAX_LOGS_PER_WINDOW) {
+                diagSuppressedLogs++;
+                return -1L;
+            }
+            diagWindowLogs++;
+            return now;
+        }
+    }
+
+    private static String diagOrientName(int orient) {
+        if (orient == android.content.res.Configuration.ORIENTATION_PORTRAIT) return "PORT";
+        if (orient == android.content.res.Configuration.ORIENTATION_LANDSCAPE) return "LAND";
+        return "UNDEF(" + orient + ")";
+    }
+
+    private static String diagRotName(int rot) {
+        switch (rot) {
+            case Surface.ROTATION_0: return "0";
+            case Surface.ROTATION_90: return "90";
+            case Surface.ROTATION_180: return "180";
+            case Surface.ROTATION_270: return "270";
+            default: return String.valueOf(rot);
+        }
+    }
+
+    private String diagFocusRole(View focused) {
+        if (focused == null) return "none";
+        if (focused == surfaceView) return "surface";
+        if (systemIme != null && focused == systemIme.getInputView()) return "imeHidden";
+        return focused.getClass().getSimpleName();
+    }
+
+    private void diagLogFclSnapshot(String stage, boolean editReq) {
+        long diagNow = diagAcquireLogTime();
+        if (diagNow < 0L) return;
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String bottomMode = prefs.getString(KEY_BOTTOM_MODE, "");
+        boolean fclMode = MODE_FCL.equals(bottomMode);
+        boolean always = prefs.getBoolean(KEY_FCL_ALWAYS, false);
+        boolean mounted = fclControllerView != null && fclControllerView.getParent() == mRoot;
+        boolean attached = fclControllerView != null && fclControllerView.isAttachedToWindow();
+        String vis = fclControllerView != null
+                ? FclControllerView.diagVisName(fclControllerView.getVisibility()) : "NULL";
+        int children = fclControllerView != null ? fclControllerView.getChildCount() : 0;
+        boolean fclHw = fclControllerView != null && fclControllerView.isHardwareAccelerated();
+        boolean rootHw = mRoot != null && mRoot.isHardwareAccelerated();
+        String fclLayer = fclControllerView != null
+                ? FclControllerView.diagLayerName(fclControllerView.getLayerType()) : "NULL";
+        FclController ctrl = fclControllerView != null ? fclControllerView.getController() : null;
+        Log.i(DIAG_TAG, "java " + stage + " t=" + diagNow
+                + " fclMode=" + fclMode
+                + " bottomMode=" + ((bottomMode == null || bottomMode.isEmpty()) ? "none" : bottomMode)
+                + " always=" + always
+                + " editReq=" + editReq
+                + " edit=" + (fclControllerView != null && fclControllerView.isEditMode())
+                + " hiddenByBack=" + mFclHiddenByBack
+                + " ctrl=" + (ctrl != null ? ctrl.id : "none")
+                + " mounted=" + mounted
+                + " attached=" + attached
+                + " vis=" + vis
+                + " children=" + children
+                + " fclHw=" + fclHw
+                + " rootHw=" + rootHw
+                + " fclLayer=" + fclLayer
+                + " swSwitch=" + FclControllerView.SOFTWARE_CONTROL_LAYERS);
+    }
 
     static {
         // Loads the single shared .so backing MainActivity, Native and
@@ -384,6 +474,19 @@ public class MainActivity extends Activity
                 if (d != null && d.getDisplayId() == displayId) {
                     pushRefreshRate();
                     updateDisplayRotation();
+                    float hz = d.getRefreshRate();
+                    if (Math.abs(hz - diagLastRefreshHz) > 0.1f) {
+                        long now = SystemClock.uptimeMillis();
+                        if (diagLastHzLogMs < 0L || now - diagLastHzLogMs >= DIAG_HZ_GAP_MS) {
+                            long diagNow = diagAcquireLogTime();
+                            if (diagNow >= 0L) {
+                                diagLastRefreshHz = hz;
+                                diagLastHzLogMs = diagNow;
+                                Log.i(DIAG_TAG, "java display-hz t=" + diagNow
+                                        + " hz=" + hz + " rot=" + diagRotName(displayRotation));
+                            }
+                        }
+                    }
                     if (hdrEnabled && !supportsHdr10())
                         onDisplayError(1);
                 } else
@@ -394,8 +497,23 @@ public class MainActivity extends Activity
     /** Keep the cached rotation current; see {@link #displayRotation}. */
     private void updateDisplayRotation() {
         Display d = getDisplay();
-        if (d != null)
-            displayRotation = d.getRotation();
+        if (d != null) {
+            int next = d.getRotation();
+            int prev = diagLastRotation;
+            displayRotation = next;
+            if (prev != next) {
+                diagLastRotation = next;
+                long diagNow = diagAcquireLogTime();
+                if (diagNow >= 0L) {
+                    Log.i(DIAG_TAG, "java rotation t=" + diagNow
+                            + " from=" + (prev < 0 ? "init" : diagRotName(prev))
+                            + " to=" + diagRotName(next)
+                            + " orient=" + diagOrientName(getResources().getConfiguration().orientation)
+                            + " root=" + (mRoot != null ? mRoot.getWidth() + "x" + mRoot.getHeight() : "0x0")
+                            + " view=" + viewWidth + "x" + viewHeight);
+                }
+            }
+        }
     }
 
     // Called from native on_fallback (display lib dropped the connection). Always
@@ -405,6 +523,11 @@ public class MainActivity extends Activity
     // after repeated root probes agree that the producer socket is really gone.
     public void onFallback(){
         Log.w(TAG, "display transport fallback");
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.w(DIAG_TAG, "java fallback t=" + diagNow
+                    + " gen=" + outputGeneration);
+        }
         int generation = outputGeneration;
         lifecycleHandler.post(() -> {
             if (generation != outputGeneration || isDestroyed())
@@ -425,6 +548,15 @@ public class MainActivity extends Activity
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java focus t=" + diagNow
+                    + " hasFocus=" + hasFocus
+                    + " resumed=" + mResumed
+                    + " imeB=" + mImeBottom
+                    + " fclVis=" + (fclControllerView != null
+                            ? FclControllerView.diagVisName(fclControllerView.getVisibility()) : "NULL"));
+        }
         if (hasFocus) {
             lifecycleHandler.removeCallbacks(delayedFocusStop);
             scheduleAutomaticImmersiveEntry();
@@ -823,6 +955,14 @@ public class MainActivity extends Activity
     }
 
     private void stopNativePipeline() {
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java pipeline-stop t=" + diagNow
+                    + " conn=" + connectedW + "x" + connectedH
+                    + " connEpoch=" + connectedSurfaceEpoch
+                    + " gen=" + outputGeneration
+                    + " sup=" + diagSuppressedLogs);
+        }
         tabletInput.cancelAll(SystemClock.uptimeMillis());
         cancelOverlayTouches();
         cancelPendingReconnect();
@@ -841,38 +981,94 @@ public class MainActivity extends Activity
     }
 
     private void scheduleReconnect() {
-        if (displayFailed || projectionRequested())
+        if (displayFailed || projectionRequested()) {
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "java reconnect-sched t=" + diagNow
+                        + " skip=" + (displayFailed ? "displayFailed" : "projReq"));
+            }
             return;
+        }
         final Surface surface = localSurface();
-        if (surface == null || !surface.isValid())
+        if (surface == null || !surface.isValid()) {
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "java reconnect-sched t=" + diagNow
+                        + " skip=surfaceInvalid");
+            }
             return;
+        }
         cancelPendingReconnect();
         pendingReconnect = () -> {
             pendingReconnect = null;
             reconnectNow(surface);
         };
-        if (connectedW == 0 && connectedH == 0)
+        long delayMs = (connectedW == 0 && connectedH == 0) ? 0L : RECONNECT_DEBOUNCE_MS;
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java reconnect-sched t=" + diagNow
+                    + " delayMs=" + delayMs
+                    + " epoch=" + localSurfaceEpoch
+                    + " view=" + viewWidth + "x" + viewHeight
+                    + " conn=" + connectedW + "x" + connectedH);
+        }
+        if (delayMs == 0L)
             lifecycleHandler.post(pendingReconnect);
         else
-            lifecycleHandler.postDelayed(pendingReconnect, RECONNECT_DEBOUNCE_MS);
+            lifecycleHandler.postDelayed(pendingReconnect, delayMs);
     }
 
     private void reconnectNow(android.view.Surface surface) {
         if (displayFailed || projectionRequested() || !surfaceReady
-                || mNative == null || surface == null || !surface.isValid())
+                || mNative == null || surface == null || !surface.isValid()) {
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "java reconnect-decide t=" + diagNow
+                        + " go=false reason=guard"
+                        + " failed=" + displayFailed
+                        + " projReq=" + projectionRequested()
+                        + " ready=" + surfaceReady
+                        + " native=" + (mNative != null)
+                        + " valid=" + (surface != null && surface.isValid()));
+            }
             return;
+        }
         boolean extended = extendedDesktopSurface != null;
-        if (!SurfaceChangePolicy.shouldReconnect(extended,
-                connectedSurfaceEpoch, extended ? 0 : localSurfaceEpoch,
+        int targetEpoch = extended ? 0 : localSurfaceEpoch;
+        boolean transportLive = mNative.activeTransportEpoch() != 0;
+        boolean withinCooldown = SystemClock.uptimeMillis() - lastReconnectTimeMs < RECONNECT_COOLDOWN_MS;
+        boolean should = SurfaceChangePolicy.shouldReconnect(extended,
+                connectedSurfaceEpoch, targetEpoch,
                 connectedW, connectedH, connectedFormat, viewWidth, viewHeight, viewFormat,
-                mNative.activeTransportEpoch() != 0,
-                SystemClock.uptimeMillis() - lastReconnectTimeMs < RECONNECT_COOLDOWN_MS))
+                transportLive, withinCooldown);
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java reconnect-decide t=" + diagNow
+                    + " go=" + should
+                    + " ext=" + extended
+                    + " epoch=" + connectedSurfaceEpoch + "->" + targetEpoch
+                    + " size=" + connectedW + "x" + connectedH + "->" + viewWidth + "x" + viewHeight
+                    + " fmt=" + connectedFormat + "->" + viewFormat
+                    + " live=" + transportLive
+                    + " cooldown=" + withinCooldown);
+        }
+        if (!should)
             return;
         if (hdrEnabled && !supportsHdr10()) {
+            long abortNow = diagAcquireLogTime();
+            if (abortNow >= 0L) {
+                Log.w(DIAG_TAG, "java reconnect-abort t=" + abortNow
+                        + " reason=hdr");
+            }
             onDisplayError(1);
             return;
         }
         if (!isSocketFile(resolveSocketPath())) {
+            long abortNow = diagAcquireLogTime();
+            if (abortNow >= 0L) {
+                Log.w(DIAG_TAG, "java reconnect-abort t=" + abortNow
+                        + " reason=socket");
+            }
             android.widget.Toast.makeText(this, "Deamon Down",
                     android.widget.Toast.LENGTH_SHORT).show();
             finish();
@@ -896,6 +1092,17 @@ public class MainActivity extends Activity
             extendedDisplays.transportChanged(0, false);
         mNative.stop();
         outputGeneration++;
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java reconnect-exec t=" + diagNow
+                    + " size=" + width + "x" + height
+                    + " turns=" + bufferTurns
+                    + " ext=" + (surface == extendedDesktopSurface)
+                    + " proj=" + projecting()
+                    + " epoch=" + localSurfaceEpoch
+                    + " rot=" + diagRotName(displayRotation)
+                    + " gen=" + outputGeneration);
+        }
         captureMouseForced = false;
         syncPointerCapture();
         resetTabletIdentitySession();
@@ -923,6 +1130,12 @@ public class MainActivity extends Activity
         int height = surfaceView.getHeight();
         if (width <= 0 || height <= 0 || (width == viewWidth && height == viewHeight))
             return;
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java surface-sync t=" + diagNow
+                    + " from=" + viewWidth + "x" + viewHeight
+                    + " to=" + width + "x" + height);
+        }
         viewWidth = width;
         viewHeight = height;
         if (!projectionRequested())
@@ -1495,13 +1708,40 @@ public class MainActivity extends Activity
             // showSoftInput(), and disabling the target there makes the first
             // bound-key press appear to do nothing.
             boolean imeWasVisible = mImeBottom > 0;
-            if (!insets.isVisible(WindowInsets.Type.ime()) && imeWasVisible) {
+            boolean imeVisible = insets.isVisible(WindowInsets.Type.ime());
+            int prevImeBottom = mImeBottom;
+            int nextImeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+            boolean imeChanged = (imeVisible != diagLastImeVisible) || (nextImeBottom != prevImeBottom);
+            boolean releasedHidden = false;
+            if (!imeVisible && imeWasVisible) {
                 View focused = getCurrentFocus();
                 systemIme.releaseHiddenInput();
+                releasedHidden = true;
                 if (focused == systemIme.getInputView() || getCurrentFocus() == null)
                     surfaceView.requestFocus();
             }
             applyImeInset(insets);
+            if (imeChanged || releasedHidden) {
+                boolean imeVisEdge = (imeVisible != diagLastImeVisible) || releasedHidden
+                        || (prevImeBottom == 0) != (mImeBottom == 0);
+                diagLastImeVisible = imeVisible;
+                long now = SystemClock.uptimeMillis();
+                boolean gapOk = diagLastImeInsetLogMs < 0L
+                        || now - diagLastImeInsetLogMs >= DIAG_IME_GAP_MS;
+                if (imeVisEdge || gapOk) {
+                    long diagNow = diagAcquireLogTime();
+                    if (diagNow >= 0L) {
+                        diagLastImeInsetLogMs = diagNow;
+                        Log.i(DIAG_TAG, "java ime-insets t=" + diagNow
+                                + " vis=" + imeVisible
+                                + " bottom=" + prevImeBottom + "->" + mImeBottom
+                                + " floating=" + mKeyboardFloating
+                                + " lift=" + imeLift
+                                + " releasedHidden=" + releasedHidden
+                                + " focus=" + diagFocusRole(getCurrentFocus()));
+                    }
+                }
+            }
             return v.onApplyWindowInsets(insets);
         });
 
@@ -1526,6 +1766,16 @@ public class MainActivity extends Activity
         root.post(this::syncPointerCapture);
 
         registerWindow();
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java startup-win t=" + diagNow
+                    + " orient=" + diagOrientName(getResources().getConfiguration().orientation)
+                    + " rot=" + diagRotName(displayRotation)
+                    + " hdr=" + hdrEnabled
+                    + " floatingIme=" + mKeyboardFloating
+                    + " autoStretch=" + autoStretch);
+        }
+        diagLogFclSnapshot("startup", prefs.getBoolean(KEY_FCL_EDIT_REQUESTED, false));
     }
 
     private static final String NOTIFICATION_CHANNEL = "anland_channel";
@@ -2659,10 +2909,12 @@ public class MainActivity extends Activity
 
         // Pick up a Keyboard-floating toggle made in Settings: update the bar's
         // backdrop and re-run the layout so the surface margin tracks the new mode.
-        mKeyboardFloating = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getBoolean(KEY_KEYBOARD_FLOATING, false);
+        SharedPreferences resumePrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        mKeyboardFloating = resumePrefs.getBoolean(KEY_KEYBOARD_FLOATING, false);
+        boolean editReqBeforeApply = resumePrefs.getBoolean(KEY_FCL_EDIT_REQUESTED, false);
         applyFclPrefs(true);
         refreshHudOverlay();
+        diagLogFclSnapshot("resume", editReqBeforeApply);
         if (virtualKeyboardView != null) {
             virtualKeyboardView.refreshKeyboardPreferences();
             if (virtualKeyboardView.getVisibility() == View.VISIBLE)
@@ -2925,6 +3177,15 @@ public class MainActivity extends Activity
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         localSurfaceEpoch++;
+        Surface s = holder != null ? holder.getSurface() : null;
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java surface-created t=" + diagNow
+                    + " epoch=" + localSurfaceEpoch
+                    + " valid=" + (s != null && s.isValid())
+                    + " proj=" + projecting()
+                    + " ext=" + (extendedDesktopSurface != null));
+        }
     }
 
     @Override
@@ -2937,6 +3198,20 @@ public class MainActivity extends Activity
         if (!projectionRequested() && width > 0 && height > 0)
             mNative.setScreenSize(width, height);
         updateDisplayRotation();
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java surface-changed t=" + diagNow
+                    + " epoch=" + localSurfaceEpoch
+                    + " size=" + width + "x" + height
+                    + " fmt=" + format
+                    + " conn=" + connectedW + "x" + connectedH
+                    + " connEpoch=" + connectedSurfaceEpoch
+                    + " connFmt=" + connectedFormat
+                    + " rot=" + diagRotName(displayRotation)
+                    + " imeB=" + mImeBottom
+                    + " projReq=" + projectionRequested()
+                    + " ext=" + (extendedDesktopSurface != null));
+        }
         ensurePointerPosition();
         surfaceReady = true;
         // Always supersede a queued reconnect; reconnectNow drops it if redundant.
@@ -2956,6 +3231,15 @@ public class MainActivity extends Activity
         Log.i(TAG, "surfaceDestroyed: delaying immersive teardown");
         localSurfaceEpoch++;
         surfaceReady = false;
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java surface-destroyed t=" + diagNow
+                    + " epoch=" + localSurfaceEpoch
+                    + " resumed=" + mResumed
+                    + " proj=" + projecting()
+                    + " ext=" + (extendedDesktopSurface != null)
+                    + " willStop=" + (!projecting() && extendedDesktopSurface == null));
+        }
         if (mResumed && immersive != null) {
             lifecycleHandler.removeCallbacks(delayedSurfaceStop);
             lifecycleHandler.postDelayed(delayedSurfaceStop, SURFACE_STOP_DELAY_MS);
@@ -2974,6 +3258,17 @@ public class MainActivity extends Activity
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         updateDisplayRotation();
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java config-changed t=" + diagNow
+                    + " orient=" + diagOrientName(newConfig.orientation)
+                    + " rot=" + diagRotName(displayRotation)
+                    + " dp=" + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp
+                    + " fclMode=" + isFclBottomMode()
+                    + " fclVis=" + (fclControllerView != null
+                            ? FclControllerView.diagVisName(fclControllerView.getVisibility()) : "NULL")
+                    + " imeB=" + mImeBottom);
+        }
         if (hdrEnabled && !supportsHdr10())
             onDisplayError(1);
         if (mRoot != null) {
@@ -3101,6 +3396,24 @@ public class MainActivity extends Activity
     }
 
     private void applyFclPrefs(boolean forceReload, boolean dimLocked) {
+        if (fclControllerView == null) return;
+        boolean editReqBefore = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(KEY_FCL_EDIT_REQUESTED, false);
+        int prevVis = fclControllerView.getVisibility();
+        boolean prevEdit = fclControllerView.isEditMode();
+        FclController prevCtrl = fclControllerView.getController();
+        String prevCtrlId = prevCtrl != null ? prevCtrl.id : null;
+        applyFclPrefsInternal(forceReload, dimLocked);
+        FclController nextCtrl = fclControllerView.getController();
+        String nextCtrlId = nextCtrl != null ? nextCtrl.id : null;
+        boolean ctrlChanged = prevCtrlId == null ? nextCtrlId != null : !prevCtrlId.equals(nextCtrlId);
+        if (forceReload || editReqBefore || prevVis != fclControllerView.getVisibility()
+                || prevEdit != fclControllerView.isEditMode() || ctrlChanged) {
+            diagLogFclSnapshot("fcl-apply", editReqBefore);
+        }
+    }
+
+    private void applyFclPrefsInternal(boolean forceReload, boolean dimLocked) {
         if (fclControllerView == null) return;
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         float sens = prefs.getFloat(KEY_MOUSE_ACCEL, 1.0f);
@@ -3255,12 +3568,22 @@ public class MainActivity extends Activity
         if (fclControllerView.getVisibility() == View.VISIBLE) {
             hideFclController();
             mFclHiddenByBack = true;
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "java fcl-toggle t=" + diagNow
+                        + " vis=GONE hiddenByBack=true");
+            }
             return;
         }
         loadFclController(fclControllerId());
         if (!fclControllerView.hasController()) return;
         mFclHiddenByBack = false;
         showFclOverlay();
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java fcl-toggle t=" + diagNow
+                    + " vis=VISIBLE hiddenByBack=false");
+        }
     }
 
     private boolean onFclSurfaceTouch(MotionEvent overlayEvent) {
@@ -3301,6 +3624,26 @@ public class MainActivity extends Activity
         int h = mRoot != null ? mRoot.getHeight() : 0;
         imeLift = w > 0 ? ImeLiftPolicy.scale(h, mImeBottom, mKeyboardFloating,
                 projectionRequested()) : 1f;
+        if (Math.abs(imeLift - diagLastImeLift) > 0.0005f) {
+            float prevLift = diagLastImeLift;
+            boolean liftEdge = (Math.abs(prevLift - 1f) <= 0.0005f)
+                    != (Math.abs(imeLift - 1f) <= 0.0005f);
+            long now = SystemClock.uptimeMillis();
+            boolean gapOk = diagLastImeLiftLogMs < 0L
+                    || now - diagLastImeLiftLogMs >= DIAG_IME_GAP_MS;
+            if (liftEdge || gapOk) {
+                long diagNow = diagAcquireLogTime();
+                if (diagNow >= 0L) {
+                    diagLastImeLift = imeLift;
+                    diagLastImeLiftLogMs = diagNow;
+                    Log.i(DIAG_TAG, "java ime-lift t=" + diagNow
+                            + " lift=" + prevLift + "->" + imeLift
+                            + " imeB=" + mImeBottom
+                            + " floating=" + mKeyboardFloating
+                            + " root=" + w + "x" + h);
+                }
+            }
+        }
         imeLiftPivotX = w / 2f;
         applyImeLift(surfaceView);
         applyImeLift(extendedDesktopView);
@@ -3493,6 +3836,15 @@ public class MainActivity extends Activity
             surfaceView.requestFocus();
             if (mRoot != null)
                 mRoot.post(this::syncPointerCapture);
+        }
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "java ime-toggle t=" + diagNow
+                    + " vis=" + visible
+                    + " imeB=" + mImeBottom
+                    + " floating=" + mKeyboardFloating
+                    + " lift=" + imeLift
+                    + " focus=" + diagFocusRole(getCurrentFocus()));
         }
     }
 

@@ -36,6 +36,20 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/* Dev-APK diagnostics: always on, non-blocking logcat INFO/WARN under one tag so
+ * Java and native lines line up by time. t= is CLOCK_MONOTONIC ms, equal to
+ * SystemClock.uptimeMillis(). Never logs pointers to buffers, input or pixels. */
+#define DIAG_TAG "AnlandDiag"
+#define DIAG_I(...) __android_log_print(ANDROID_LOG_INFO, DIAG_TAG, __VA_ARGS__)
+#define DIAG_W(...) __android_log_print(ANDROID_LOG_WARN, DIAG_TAG, __VA_ARGS__)
+#define DIAG_EARLY 5
+#define DIAG_PERIOD 300
+#define DIAG_WINDOW_NS (1000ULL * 1000ULL * 1000ULL)
+#define DIAG_GLOBAL_MAX_PER_SEC 20
+#define DIAG_INFO_GAP_NS (500ULL * 1000ULL * 1000ULL)
+#define DIAG_WARN_GAP_NS (1000ULL * 1000ULL * 1000ULL)
+#define DIAG_SLOW_NS (20ULL * 1000ULL * 1000ULL)
+
 #define MAX_COLLECT_BUFS 8
 #define CONNECT_DISPLAY_REJECTED -2
 #define PACING_REPORT_INTERVAL_NS (5ULL * 1000ULL * 1000ULL * 1000ULL)
@@ -56,6 +70,21 @@ struct consumer_pacing {
     struct pacing_sample acquire_fence_wait;
     struct pacing_sample buffer_reuse;
 };
+
+/* Cumulative counters per operation; relaxed atomics, diagnostics only.
+ * Never reset across reconnects or pipeline restarts so totals stay monotonic. */
+struct diag_op {
+    atomic_ullong n, err, slow, last_warn_ns, last_info_ns;
+};
+
+static void diag_op_init(struct diag_op *o)
+{
+    atomic_init(&o->n, 0);
+    atomic_init(&o->err, 0);
+    atomic_init(&o->slow, 0);
+    atomic_init(&o->last_warn_ns, 0);
+    atomic_init(&o->last_info_ns, 0);
+}
 
 /* Saved JVM reference for event-thread JNI callbacks. Process-global (the JVM is);
  * the per-thread env is attached as needed. Callback targets are per instance. */
@@ -100,6 +129,11 @@ struct consumer_state {
     ANativeWindowBuffer *buf_anb[MAX_COLLECT_BUFS];
     uint64_t buffer_queued_at_ns[MAX_COLLECT_BUFS];
     struct consumer_pacing pacing;
+    struct diag_op diag_dequeue, diag_queue, diag_cancel, diag_connect;
+    atomic_ullong diag_pipeline_gen;
+    atomic_ullong diag_connect_size_last_ns;
+    atomic_ullong diag_rate_state; /* packed (monotonic_sec << 16) | count_in_sec */
+    atomic_ullong diag_suppressed;
 
     int screen_w;
     int screen_h;
@@ -293,6 +327,99 @@ static uint64_t monotonic_now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static bool diag_try_gap(atomic_ullong *last_ns_atom, uint64_t now_ns, uint64_t gap_ns)
+{
+    unsigned long long last = atomic_load_explicit(last_ns_atom, memory_order_relaxed);
+    for (;;) {
+        if (last && (now_ns < last || now_ns - last < gap_ns))
+            return false;
+        if (atomic_compare_exchange_weak_explicit(
+                last_ns_atom, &last, (unsigned long long)now_ns,
+                memory_order_relaxed, memory_order_relaxed))
+            return true;
+    }
+}
+
+/* Lock-free per-instance global ceiling across all native AnlandDiag logs so neither
+ * hot-path ops nor reconnect storms can stall the Surface/render thread. */
+static bool diag_allow_global(struct consumer_state *s, uint64_t now_ns)
+{
+    const unsigned long long sec = (unsigned long long)(now_ns / DIAG_WINDOW_NS);
+    unsigned long long cur =
+        atomic_load_explicit(&s->diag_rate_state, memory_order_relaxed);
+    for (;;) {
+        const unsigned long long cur_sec = cur >> 16;
+        const unsigned long long cur_cnt = cur & 0xFFFFULL;
+        unsigned long long next;
+        if (sec <= cur_sec) {
+            if (cur_cnt >= DIAG_GLOBAL_MAX_PER_SEC) {
+                atomic_fetch_add_explicit(&s->diag_suppressed, 1, memory_order_relaxed);
+                return false;
+            }
+            next = (cur_sec << 16) | (cur_cnt + 1ULL);
+        } else {
+            next = (sec << 16) | 1ULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &s->diag_rate_state, &cur, next,
+                memory_order_relaxed, memory_order_relaxed))
+            return true;
+    }
+}
+
+/* 0 = skip, 1 = INFO sample (early, post-connect first frame, or periodic), 2 = WARN
+ * (error, slow or notable). Totals stay cumulative; every emission passes diag_allow_global. */
+static int diag_gate(struct consumer_state *s, struct diag_op *o, bool bad,
+                     bool force_sample, uint64_t now_ns)
+{
+    const unsigned long long n = atomic_fetch_add_explicit(&o->n, 1, memory_order_relaxed) + 1;
+    if (bad) {
+        if (!diag_try_gap(&o->last_warn_ns, now_ns, DIAG_WARN_GAP_NS))
+            return 0;
+        return diag_allow_global(s, now_ns) ? 2 : 0;
+    }
+    const bool early = n <= DIAG_EARLY;
+    const bool periodic = n % DIAG_PERIOD == 0;
+    if (!force_sample && !early && !periodic)
+        return 0;
+    if (!force_sample && !early && !diag_try_gap(&o->last_info_ns, now_ns, DIAG_INFO_GAP_NS))
+        return 0;
+    return diag_allow_global(s, now_ns) ? 1 : 0;
+}
+
+/* Geometry values are copied by the caller while it still holds the buffer. */
+static void diag_buffer_op(struct consumer_state *s, const char *op, struct diag_op *o,
+                           bool notable, bool first_frame, int rc, bool had_fence,
+                           uint64_t start_ns, int w, int h, int fmt, int stride)
+{
+    const uint64_t now = monotonic_now_ns();
+    const uint64_t dur_ns = now >= start_ns ? now - start_ns : 0;
+    const bool slow = dur_ns >= DIAG_SLOW_NS;
+    if (rc != 0)
+        atomic_fetch_add_explicit(&o->err, 1, memory_order_relaxed);
+    if (slow)
+        atomic_fetch_add_explicit(&o->slow, 1, memory_order_relaxed);
+    const int level = diag_gate(s, o, rc != 0 || slow || notable, first_frame, now);
+    if (!level)
+        return;
+    const unsigned long long gen =
+        atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed);
+    const unsigned long long n = atomic_load_explicit(&o->n, memory_order_relaxed);
+    const unsigned long long err = atomic_load_explicit(&o->err, memory_order_relaxed);
+    const unsigned long long nslow = atomic_load_explicit(&o->slow, memory_order_relaxed);
+    const char *first_tag = first_frame ? " first=1" : "";
+    if (level == 2)
+        DIAG_W("native %s t=%llu p=%d gen=%llu%s n=%llu rc=%d fence=%d dur_us=%llu size=%dx%d "
+               "fmt=%d stride_px=%d err=%llu slow=%llu", op,
+               (unsigned long long)(now / 1000000ULL), s->is_primary, gen, first_tag, n, rc,
+               had_fence, (unsigned long long)(dur_ns / 1000ULL), w, h, fmt, stride, err, nslow);
+    else
+        DIAG_I("native %s t=%llu p=%d gen=%llu%s n=%llu rc=%d fence=%d dur_us=%llu size=%dx%d "
+               "fmt=%d stride_px=%d err=%llu slow=%llu", op,
+               (unsigned long long)(now / 1000000ULL), s->is_primary, gen, first_tag, n, rc,
+               had_fence, (unsigned long long)(dur_ns / 1000ULL), w, h, fmt, stride, err, nslow);
+}
+
 static void pacing_add(struct pacing_sample *sample, uint64_t duration_ns)
 {
     sample->total_ns += duration_ns;
@@ -349,12 +476,19 @@ static void pacing_report_if_due(struct consumer_state *s, uint64_t now_ns)
 /* Disconnect is allowed to wake a blocked dequeue. Hold a buffer reference
  * across processing and serialize submission with that disconnect. */
 static int dequeue_surface_buffer(struct consumer_state *s, ANativeWindowBuffer **buffer,
-                                  int *fence)
+                                  int *fence, bool *first_frame)
 {
+    const uint64_t start_ns = monotonic_now_ns();
     int result = s->running ? api.dequeueBuffer(s->window, buffer, fence) : -ECANCELED;
+    int w = 0, h = 0, fmt = 0, stride = 0;
+    const bool had_fence = *fence >= 0;
     pthread_mutex_lock(&s->window_lock);
     if (result == 0 && *buffer && s->running) {
         (*buffer)->common.incRef(&(*buffer)->common);
+        w = (*buffer)->width;
+        h = (*buffer)->height;
+        fmt = (*buffer)->format;
+        stride = (*buffer)->stride;
     } else {
         if (*fence >= 0)
             close(*fence);
@@ -364,12 +498,21 @@ static int dequeue_surface_buffer(struct consumer_state *s, ANativeWindowBuffer 
             result = -ECANCELED;
     }
     pthread_mutex_unlock(&s->window_lock);
+    const bool want_first = first_frame && *first_frame && result == 0;
+    if (want_first)
+        *first_frame = false;
+    diag_buffer_op(s, "dequeue", &s->diag_dequeue, false, want_first, result, had_fence,
+                   start_ns, w, h, fmt, stride);
     return result;
 }
 
 static int submit_surface_buffer(struct consumer_state *s, ANativeWindowBuffer *buffer,
-                                 int fence, bool queue)
+                                 int fence, bool queue, bool *first_frame)
 {
+    const uint64_t start_ns = monotonic_now_ns();
+    /* Copy while the dequeue reference is held; nothing dereferences buffer after decRef. */
+    const int w = buffer->width, h = buffer->height, fmt = buffer->format;
+    const int stride = buffer->stride;
     pthread_mutex_lock(&s->window_lock);
     int result = -ECANCELED;
     if (s->running)
@@ -379,6 +522,12 @@ static int submit_surface_buffer(struct consumer_state *s, ANativeWindowBuffer *
         close(fence);
     pthread_mutex_unlock(&s->window_lock);
     buffer->common.decRef(&buffer->common);
+    const bool want_first = queue && first_frame && *first_frame && result == 0;
+    if (want_first)
+        *first_frame = false;
+    diag_buffer_op(s, queue ? "queue" : "cancel",
+                   queue ? &s->diag_queue : &s->diag_cancel,
+                   !queue, want_first, result, fence >= 0, start_ns, w, h, fmt, stride);
     return result;
 }
 
@@ -402,9 +551,10 @@ static bool wait_for_render_fd(struct consumer_state *s, int fd, int timeout_ms)
 
 static int queue_surface_buffer(struct consumer_state *s,
                                 ANativeWindowBuffer *buffer, int fence_fd,
-                                int buffer_index, uint64_t completion_ns)
+                                int buffer_index, uint64_t completion_ns,
+                                bool *first_frame)
 {
-    const int rc = submit_surface_buffer(s, buffer, fence_fd, true);
+    const int rc = submit_surface_buffer(s, buffer, fence_fd, true, first_frame);
     const uint64_t queued_ns = monotonic_now_ns();
     if (buffer_index >= 0 && buffer_index < s->buf_count)
         s->buffer_queued_at_ns[buffer_index] = rc == 0 ? queued_ns : 0;
@@ -428,18 +578,18 @@ static int collect_dmabufs(struct consumer_state *s)
     for (int attempt = 0; s->running && attempt < target * 4 && found < target; attempt++) {
         ANativeWindowBuffer *anb = NULL;
         int fence = -1;
-        if (dequeue_surface_buffer(s, &anb, &fence) < 0)
+        if (dequeue_surface_buffer(s, &anb, &fence, NULL) < 0)
             break;
 
         if (!anb->handle || anb->handle->numFds < 1) {
             LOGE("dequeued buffer has no dma-buf handle on attempt %d", attempt);
-            submit_surface_buffer(s, anb, fence, false);
+            submit_surface_buffer(s, anb, fence, false, NULL);
             continue;
         }
         if ((uint32_t)anb->format != s->pixel_format || anb->stride <= 0) {
             LOGE("buffer format/stride mismatch: requested=%u actual=%d stride=%d",
                  s->pixel_format, anb->format, anb->stride);
-            submit_surface_buffer(s, anb, fence, false);
+            submit_surface_buffer(s, anb, fence, false, NULL);
             break;
         }
 
@@ -453,7 +603,7 @@ static int collect_dmabufs(struct consumer_state *s)
             .stride = anb->stride * 4, .width = anb->width, .height = anb->height,
             .format = (uint32_t)anb->format,
         };
-        if (submit_surface_buffer(s, anb, fence, true) != 0) {
+        if (submit_surface_buffer(s, anb, fence, true, NULL) != 0) {
             if (dmabuf >= 0)
                 close(dmabuf);
             break;
@@ -1185,6 +1335,19 @@ static int do_connect(struct consumer_state *s)
     int sh = s->cfg_screen_height;
     pthread_mutex_unlock(&s->cfg_lock);
 
+    {
+        const uint64_t now = monotonic_now_ns();
+        if (diag_try_gap(&s->diag_connect_size_last_ns, now, DIAG_INFO_GAP_NS) &&
+            diag_allow_global(s, now)) {
+            DIAG_I("native connect-size t=%llu p=%d gen=%llu custom=%dx%d holder=%dx%d "
+                   "window=%dx%d fmt=%d turns=%d retained=%d",
+                   (unsigned long long)(now / 1000000ULL), s->is_primary,
+                   atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed),
+                   cw, ch, sw, sh, (int)ANativeWindow_getWidth(win),
+                   (int)ANativeWindow_getHeight(win), (int)ANativeWindow_getFormat(win),
+                   s->buffer_turns, s->retained_surface);
+        }
+    }
     if (cw > 0 && ch > 0) {
         s->screen_w = cw;
         s->screen_h = ch;
@@ -1378,12 +1541,34 @@ static void *render_thread_func(void *arg)
     LOGI("render thread started");
 
     bool reconnect = true;
+    bool first_dq_after_connect = false;
+    bool first_q_after_connect = false;
     while (s->running) {
         if (reconnect) {
             LOGI("reconnecting...");
+            const uint64_t connect_start_ns = monotonic_now_ns();
             TracyCZoneN(zConnect, "do_connect", 1);
             int rc = do_connect(s);
             TracyCZoneEnd(zConnect);
+            {
+                const uint64_t now = monotonic_now_ns();
+                const uint64_t dur_us = now >= connect_start_ns
+                                            ? (now - connect_start_ns) / 1000ULL : 0;
+                if (rc < 0)
+                    atomic_fetch_add_explicit(&s->diag_connect.err, 1, memory_order_relaxed);
+                const int level = diag_gate(s, &s->diag_connect, rc < 0, rc == 0, now);
+                if (level)
+                    __android_log_print(
+                        level == 2 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, DIAG_TAG,
+                        "native connect t=%llu p=%d gen=%llu rc=%d dur_us=%llu screen=%dx%d "
+                        "bufs=%d fmt=%u n=%llu err=%llu",
+                        (unsigned long long)(now / 1000000ULL), s->is_primary,
+                        atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed),
+                        rc, (unsigned long long)dur_us, s->screen_w, s->screen_h, s->buf_count,
+                        s->pixel_format,
+                        atomic_load_explicit(&s->diag_connect.n, memory_order_relaxed),
+                        atomic_load_explicit(&s->diag_connect.err, memory_order_relaxed));
+            }
             if (rc == CONNECT_DISPLAY_REJECTED)
                 break;
             if (rc < 0) {
@@ -1393,6 +1578,8 @@ static void *render_thread_func(void *arg)
                 continue;
             }
             reconnect = false;
+            first_dq_after_connect = true;
+            first_q_after_connect = true;
         }
         if (!s->running)
             break;
@@ -1400,7 +1587,7 @@ static void *render_thread_func(void *arg)
         ANativeWindowBuffer *anb = NULL;
         int acqfence = -1;
         TracyCZoneN(zDequeue, "dequeueBuffer", 1);
-        int dq = dequeue_surface_buffer(s, &anb, &acqfence);
+        int dq = dequeue_surface_buffer(s, &anb, &acqfence, &first_dq_after_connect);
         TracyCZoneEnd(zDequeue);
         const uint64_t dequeued_ns = monotonic_now_ns();
         if (dq != 0 || !anb) {
@@ -1416,7 +1603,7 @@ static void *render_thread_func(void *arg)
             continue;
         }
         if (s->active_hdr_enabled && (uint32_t)anb->format != s->pixel_format) {
-            submit_surface_buffer(s, anb, acqfence, false);
+            submit_surface_buffer(s, anb, acqfence, false, NULL);
             reject_display(s, 2);
             break;
         }
@@ -1432,7 +1619,7 @@ static void *render_thread_func(void *arg)
                 pacing_add(&s->pacing.acquire_fence_wait, wait_end_ns - wait_start_ns);
             TracyCZoneEnd(zAcqFence);
             if (!acquired) {
-                submit_surface_buffer(s, anb, acqfence, false);
+                submit_surface_buffer(s, anb, acqfence, false, NULL);
                 continue;
             }
             close(acqfence);
@@ -1448,15 +1635,15 @@ static void *render_thread_func(void *arg)
 
         if (idx < 0) {
             if (s->active_hdr_enabled) {
-                submit_surface_buffer(s, anb, -1, false);
+                submit_surface_buffer(s, anb, -1, false, NULL);
                 reject_display(s, 2);
                 break;
             }
             if (s->direct_parent) {
-                submit_surface_buffer(s, anb, -1, false);
+                submit_surface_buffer(s, anb, -1, false, NULL);
                 break;
             }
-            queue_surface_buffer(s, anb, -1, -1, 0);
+            queue_surface_buffer(s, anb, -1, -1, 0, &first_q_after_connect);
             wait_for_render_fd(s, -1, 16);
             continue;
         }
@@ -1471,7 +1658,7 @@ static void *render_thread_func(void *arg)
         TracyCZoneEnd(zSelect);
         if (sel < 0) {
             reconnect = true;
-            submit_surface_buffer(s, anb, -1, false);
+            submit_surface_buffer(s, anb, -1, false, NULL);
             if (s->direct_parent)
                 break;
             wait_for_render_fd(s, -1, 16);
@@ -1491,12 +1678,13 @@ static void *render_thread_func(void *arg)
             pacing_add(&s->pacing.producer_wait, completion_ns - wait_start_ns);
         }
         if (rendered < 0 || !s->running) {
-            submit_surface_buffer(s, anb, rfence, false);
+            submit_surface_buffer(s, anb, rfence, false, NULL);
             if (s->direct_parent)
                 break;
             continue;
         }
-        int queue_rc = queue_surface_buffer(s, anb, rfence, idx, completion_ns);
+        int queue_rc = queue_surface_buffer(s, anb, rfence, idx, completion_ns,
+                                            &first_q_after_connect);
         if (rendered == 0)
             wait_for_render_fd(s, -1, 16);
         if (queue_rc != 0) {
@@ -1543,6 +1731,21 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
 
 static void stop_pipeline(JNIEnv *env, struct consumer_state *s)
 {
+    const uint64_t now = monotonic_now_ns();
+    if (diag_allow_global(s, now)) {
+        DIAG_I("native stop t=%llu p=%d gen=%llu was_running=%d dq=%llu/%llu q=%llu/%llu "
+               "cancel=%llu/%llu sup=%llu (n/err)",
+               (unsigned long long)(now / 1000000ULL), s->is_primary,
+               atomic_load_explicit(&s->diag_pipeline_gen, memory_order_relaxed),
+               (int)atomic_load_explicit(&s->running, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_dequeue.n, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_dequeue.err, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_queue.n, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_queue.err, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_cancel.n, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_cancel.err, memory_order_relaxed),
+               atomic_load_explicit(&s->diag_suppressed, memory_order_relaxed));
+    }
     s->running = false;
     s->event_running = false;
     if (s->render_joinable) {
@@ -1609,6 +1812,14 @@ Java_com_anland_consumer_Native_nativeCreate(JNIEnv *env, jclass clazz, jboolean
     atomic_init(&s->running, false);
     atomic_init(&s->event_running, false);
     atomic_init(&s->refresh_mhz, 0);
+    diag_op_init(&s->diag_dequeue);
+    diag_op_init(&s->diag_queue);
+    diag_op_init(&s->diag_cancel);
+    diag_op_init(&s->diag_connect);
+    atomic_init(&s->diag_pipeline_gen, 0);
+    atomic_init(&s->diag_connect_size_last_ns, 0);
+    atomic_init(&s->diag_rate_state, 0);
+    atomic_init(&s->diag_suppressed, 0);
     pthread_mutex_init(&s->window_lock, NULL);
     pthread_mutex_init(&s->ctx_lock, NULL);
     pthread_mutex_init(&s->input_lock, NULL);
@@ -1777,6 +1988,16 @@ static bool start_pipeline(JNIEnv *env, struct consumer_state *s, jobject surfac
     stop_pipeline(env, s);
     s->buffer_turns = bufferTurns;
     s->retained_surface = retainedSurface;
+    {
+        const unsigned long long gen =
+            atomic_fetch_add_explicit(&s->diag_pipeline_gen, 1, memory_order_relaxed) + 1;
+        const uint64_t now = monotonic_now_ns();
+        if (diag_allow_global(s, now)) {
+            DIAG_I("native start t=%llu p=%d gen=%llu secondary=%d turns=%d retained=%d surface=%d",
+                   (unsigned long long)(now / 1000000ULL), s->is_primary, gen,
+                   s->direct_parent != NULL, bufferTurns, retainedSurface, surface != NULL);
+        }
+    }
     pthread_once(&api_once, load_window_api);
     if (api_status < 0) {
         LOGE("failed to load ANativeWindow hidden API");

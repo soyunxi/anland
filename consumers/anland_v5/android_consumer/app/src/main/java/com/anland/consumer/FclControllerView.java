@@ -59,6 +59,14 @@ import java.util.Random;
  */
 public class FclControllerView extends FrameLayout {
     private static final String TAG = "FclControllerView";
+    private static final String DIAG_TAG = "AnlandDiag";
+    private static final int DIAG_DRAW_PERIOD = 300;
+    private static final long DIAG_LOG_WINDOW_MS = 1000L;
+    private static final int DIAG_DRAW_MAX_PER_WINDOW = 4;
+    private static final int DIAG_TOTAL_MAX_PER_WINDOW = 12;
+    private static final long DIAG_DRAW_INFO_GAP_MS = 1000L;
+    private static final long DIAG_WARN_GAP_MS = 1000L;
+    private static final long DIAG_LAYERS_GAP_MS = 500L;
     private static final String PREFS_NAME = "anland_settings";
 
     public static final int FCL_MOUSE_LEFT = 1000;
@@ -177,6 +185,127 @@ public class FclControllerView extends FrameLayout {
     private float surfaceYPrecision = 1.0f;
     private int surfaceEdgeFlags = 0;
     private int surfaceFlags = 0;
+
+    // Dev-APK non-blocking diagnostics (matches native AnlandDiag t= ms).
+    // Seen-state bitmasks cover all 32 5-bit state combinations without per-child fields
+    // or cross-control ping-pong; all emissions share a synchronized per-second rate cap.
+    private final Object diagRateLock = new Object();
+    private long diagBtnDrawCount = 0L;
+    private long diagDirDrawCount = 0L;
+    private long diagDrawMismatchCount = 0L;
+    private volatile long diagSuppressedLogs = 0L;
+    private long diagWindowStartMs = -1L;
+    private int diagWindowTotalLogs = 0;
+    private int diagWindowDrawLogs = 0;
+    private long diagLastDrawInfoMs = -1L;
+    private long diagLastDrawWarnMs = -1L;
+    private long diagLastLayersLogMs = -1L;
+    private int diagSeenBtnStates = 0;
+    private int diagSeenDirStates = 0;
+    private int diagLastSwCount = -1;
+    private int diagLastNoneCount = -1;
+    private int diagLastHwCount = -1;
+    private int diagLastMeasureW = -1;
+    private int diagLastMeasureH = -1;
+    private int diagLastViewLayer = -1;
+    private boolean diagLastViewHw = false;
+
+    static String diagVisName(int vis) {
+        return vis == VISIBLE ? "VIS" : (vis == INVISIBLE ? "INVIS" : "GONE");
+    }
+
+    static String diagLayerName(int layerType) {
+        return layerType == LAYER_TYPE_SOFTWARE ? "SW"
+                : (layerType == LAYER_TYPE_HARDWARE ? "HW" : "NONE");
+    }
+
+    private long diagAcquireLogTime(boolean isDraw) {
+        synchronized (diagRateLock) {
+            long now = SystemClock.uptimeMillis();
+            if (diagWindowStartMs < 0L || now - diagWindowStartMs >= DIAG_LOG_WINDOW_MS) {
+                diagWindowStartMs = now;
+                diagWindowTotalLogs = 0;
+                diagWindowDrawLogs = 0;
+            }
+            if (diagWindowTotalLogs >= DIAG_TOTAL_MAX_PER_WINDOW
+                    || (isDraw && diagWindowDrawLogs >= DIAG_DRAW_MAX_PER_WINDOW)) {
+                diagSuppressedLogs++;
+                return -1L;
+            }
+            diagWindowTotalLogs++;
+            if (isDraw) {
+                diagWindowDrawLogs++;
+            }
+            return now;
+        }
+    }
+
+    private long diagAcquireLogTime() {
+        return diagAcquireLogTime(false);
+    }
+
+    private void diagRecordDraw(boolean isButton, View child, Canvas canvas) {
+        final boolean canvasHw = canvas.isHardwareAccelerated();
+        final int childLayer = child.getLayerType();
+        final boolean viewHw = child.isHardwareAccelerated();
+        final boolean expectedSw = shouldUseSoftwareControlLayer(
+                SOFTWARE_CONTROL_LAYERS, child.getWidth(), child.getHeight(), getWidth(), getHeight());
+        final boolean mismatch = expectedSw && (childLayer != LAYER_TYPE_SOFTWARE || canvasHw);
+        final int stateBit = 1 << ((childLayer & 0x3) | (canvasHw ? 4 : 0) | (viewHw ? 8 : 0)
+                | (expectedSw ? 16 : 0));
+        final long n = isButton ? ++diagBtnDrawCount : ++diagDirDrawCount;
+        final boolean isNewState = ((isButton ? diagSeenBtnStates : diagSeenDirStates) & stateBit) == 0;
+        if (mismatch) {
+            diagDrawMismatchCount++;
+            long now = SystemClock.uptimeMillis();
+            boolean warnDue = diagLastDrawWarnMs < 0L
+                    || now - diagLastDrawWarnMs >= DIAG_WARN_GAP_MS;
+            if (isNewState || warnDue) {
+                long diagNow = diagAcquireLogTime(true);
+                if (diagNow >= 0L) {
+                    if (isButton) diagSeenBtnStates |= stateBit;
+                    else diagSeenDirStates |= stateBit;
+                    diagLastDrawWarnMs = diagNow;
+                    Log.w(DIAG_TAG, "fcl draw t=" + diagNow
+                            + " kind=" + (isButton ? "btn" : "dir")
+                            + " n=" + n
+                            + " canvasHw=" + canvasHw
+                            + " viewHw=" + viewHw
+                            + " layer=" + diagLayerName(childLayer)
+                            + " expectedSw=" + expectedSw
+                            + " size=" + child.getWidth() + "x" + child.getHeight()
+                            + " mismatch=" + diagDrawMismatchCount
+                            + " sup=" + diagSuppressedLogs);
+                }
+            }
+            return;
+        }
+        if (!isNewState && n % DIAG_DRAW_PERIOD != 0L) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        boolean periodicDue = (n % DIAG_DRAW_PERIOD == 0L)
+                && (diagLastDrawInfoMs < 0L
+                || now - diagLastDrawInfoMs >= DIAG_DRAW_INFO_GAP_MS);
+        if (isNewState || periodicDue) {
+            long diagNow = diagAcquireLogTime(true);
+            if (diagNow >= 0L) {
+                if (isButton) diagSeenBtnStates |= stateBit;
+                else diagSeenDirStates |= stateBit;
+                diagLastDrawInfoMs = diagNow;
+                Log.i(DIAG_TAG, "fcl draw t=" + diagNow
+                        + " kind=" + (isButton ? "btn" : "dir")
+                        + " n=" + n
+                        + " canvasHw=" + canvasHw
+                        + " viewHw=" + viewHw
+                        + " layer=" + diagLayerName(childLayer)
+                        + " expectedSw=" + expectedSw
+                        + " size=" + child.getWidth() + "x" + child.getHeight()
+                        + " mismatch=" + diagDrawMismatchCount
+                        + " sup=" + diagSuppressedLogs);
+            }
+        }
+    }
 
     public FclControllerView(Context context) {
         super(context);
@@ -407,12 +536,24 @@ public class FclControllerView extends FrameLayout {
 
     @Override
     public void setVisibility(int visibility) {
+        int prev = getVisibility();
         if (visibility != VISIBLE) {
             dismissEditorDialogs();
             setEditMode(false);
             releaseAll();
         }
         super.setVisibility(visibility);
+        if (prev != visibility) {
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "fcl vis t=" + diagNow
+                        + " from=" + diagVisName(prev) + " to=" + diagVisName(visibility)
+                        + " attached=" + isAttachedToWindow()
+                        + " hasCtrl=" + (controller != null)
+                        + " children=" + getChildCount()
+                        + " size=" + getWidth() + "x" + getHeight());
+            }
+        }
         if (visibility == VISIBLE && pendingRebuild && controller != null
                 && getWidth() > 0 && getHeight() > 0) {
             scheduleRebuild();
@@ -581,7 +722,31 @@ public class FclControllerView extends FrameLayout {
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "fcl attach t=" + diagNow
+                    + " vis=" + diagVisName(getVisibility())
+                    + " viewHw=" + isHardwareAccelerated()
+                    + " viewLayer=" + diagLayerName(getLayerType())
+                    + " swSwitch=" + SOFTWARE_CONTROL_LAYERS
+                    + " children=" + getChildCount()
+                    + " size=" + getWidth() + "x" + getHeight());
+        }
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "fcl detach t=" + diagNow
+                    + " vis=" + diagVisName(getVisibility())
+                    + " children=" + getChildCount()
+                    + " draws=" + diagBtnDrawCount + "/" + diagDirDrawCount
+                    + " mismatch=" + diagDrawMismatchCount
+                    + " sup=" + diagSuppressedLogs);
+        }
         removeCallbacks(rebuildRunnable);
         removeCallbacks(relayoutRunnable);
         dismissEditorDialogs();
@@ -593,11 +758,22 @@ public class FclControllerView extends FrameLayout {
     public void rebuild() {
         removeCallbacks(rebuildRunnable);
         if (controller == null) {
+            boolean hadControls = !controls.isEmpty() || pendingRebuild;
             pendingRebuild = false;
             releaseAll();
             removeAllViews();
             controls.clear();
             groupVisible.clear();
+            diagLastSwCount = -1;
+            diagSeenBtnStates = 0;
+            diagSeenDirStates = 0;
+            if (hadControls) {
+                long diagNow = diagAcquireLogTime();
+                if (diagNow >= 0L) {
+                    Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+                            + " ctrl=none cleared=true");
+                }
+            }
             return;
         }
         int w = getWidth();
@@ -606,6 +782,12 @@ public class FclControllerView extends FrameLayout {
             // Defer until onSizeChanged reports valid dimensions; never spin-post.
             releaseAll();
             pendingRebuild = true;
+            long diagNow = diagAcquireLogTime();
+            if (diagNow >= 0L) {
+                Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+                        + " ctrl=" + controller.id + " deferred=true size=" + w + "x" + h
+                        + " vis=" + diagVisName(getVisibility()));
+            }
             return;
         }
         pendingRebuild = false;
@@ -614,6 +796,9 @@ public class FclControllerView extends FrameLayout {
         removeAllViews();
         controls.clear();
         groupVisible.clear();
+        diagLastSwCount = -1;
+        diagSeenBtnStates = 0;
+        diagSeenDirStates = 0;
         loadPositions();
 
         for (FclController.ViewGroup vg : controller.viewGroups) {
@@ -635,6 +820,16 @@ public class FclControllerView extends FrameLayout {
                 addView(dv);
                 controls.add(dv);
             }
+        }
+        long diagNow = diagAcquireLogTime();
+        if (diagNow >= 0L) {
+            Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+                    + " ctrl=" + controller.id
+                    + " size=" + w + "x" + h
+                    + " vis=" + diagVisName(getVisibility())
+                    + " children=" + controls.size()
+                    + " swSwitch=" + SOFTWARE_CONTROL_LAYERS
+                    + " viewHw=" + isHardwareAccelerated());
         }
         requestLayout();
     }
@@ -780,6 +975,9 @@ public class FclControllerView extends FrameLayout {
             w = dm.widthPixels;
             h = dm.heightPixels;
         }
+        int swCount = 0;
+        int noneCount = 0;
+        int hwCount = 0;
         for (int i = 0; i < getChildCount(); i++) {
             View child = getChildAt(i);
             int cw = childWidth(child, w, h);
@@ -794,6 +992,41 @@ public class FclControllerView extends FrameLayout {
                         MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
                         MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
                 applyControlLayerType(child, 0, 0, w, h);
+            }
+            if (child instanceof FclButtonView || child instanceof FclDirectionView) {
+                int lt = child.getLayerType();
+                if (lt == LAYER_TYPE_SOFTWARE) swCount++;
+                else if (lt == LAYER_TYPE_HARDWARE) hwCount++;
+                else noneCount++;
+            }
+        }
+        int viewLayer = getLayerType();
+        boolean viewHw = isHardwareAccelerated();
+        if ((swCount + noneCount + hwCount > 0 || diagLastSwCount > 0)
+                && (swCount != diagLastSwCount || noneCount != diagLastNoneCount
+                || hwCount != diagLastHwCount || w != diagLastMeasureW || h != diagLastMeasureH
+                || viewLayer != diagLastViewLayer || viewHw != diagLastViewHw)) {
+            long now = SystemClock.uptimeMillis();
+            boolean gapOk = diagLastLayersLogMs < 0L
+                    || now - diagLastLayersLogMs >= DIAG_LAYERS_GAP_MS;
+            if (gapOk) {
+                long diagNow = diagAcquireLogTime(false);
+                if (diagNow >= 0L) {
+                    diagLastSwCount = swCount;
+                    diagLastNoneCount = noneCount;
+                    diagLastHwCount = hwCount;
+                    diagLastMeasureW = w;
+                    diagLastMeasureH = h;
+                    diagLastViewLayer = viewLayer;
+                    diagLastViewHw = viewHw;
+                    diagLastLayersLogMs = diagNow;
+                    Log.i(DIAG_TAG, "fcl layers t=" + diagNow
+                            + " size=" + w + "x" + h
+                            + " swSwitch=" + SOFTWARE_CONTROL_LAYERS
+                            + " viewLayer=" + diagLayerName(viewLayer)
+                            + " viewHw=" + viewHw
+                            + " ctrlLayers(sw/none/hw)=" + swCount + "/" + noneCount + "/" + hwCount);
+                }
             }
         }
         setMeasuredDimension(w, h);
@@ -2250,6 +2483,7 @@ public class FclControllerView extends FrameLayout {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            diagRecordDraw(true, this, canvas);
             FclController.ButtonStyle s = data.style;
             float strokeW = dp((pressed ? s.strokeWidthPressed : s.strokeWidth) / 10f);
             float radius = dp((pressed ? s.cornerRadiusPressed : s.cornerRadius) / 10f);
@@ -2893,6 +3127,7 @@ public class FclControllerView extends FrameLayout {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            diagRecordDraw(false, this, canvas);
             if ("BUTTON".equals(data.style.styleType)) {
                 drawPad(canvas);
             } else {
