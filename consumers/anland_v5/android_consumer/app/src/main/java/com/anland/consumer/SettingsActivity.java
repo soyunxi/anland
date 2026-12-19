@@ -18,6 +18,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.CountDownTimer;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -173,11 +175,13 @@ public class SettingsActivity extends Activity {
     private static final int REQ_IMPORT_HUD_LAYOUT = 2003;
     private static final int REQ_IMPORT_FCL_CONTROLLER = 2004;
     private static final int REQ_EXPORT_FCL_CONTROLLER = 2005;
+    private static final int REQ_EXPORT_DIAGNOSTIC_LOGS = 2006;
     private String pendingHudExport;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DiagnosticFileLog.init(this);
         if (savedInstanceState != null) {
             pendingHudExport = savedInstanceState.getString("pending_hud_export");
             restoredProjectionSource = savedInstanceState.getString("projection_source");
@@ -410,6 +414,7 @@ public class SettingsActivity extends Activity {
         LinearLayout root = newPage(R.string.cat_general_title);
         buildOrientationSection(root);
         buildNotificationSection(root);
+        buildDiagnosticSection(root);
         setContent(root);
     }
 
@@ -1317,6 +1322,82 @@ public class SettingsActivity extends Activity {
         notificationHint.setTextColor(Color.GRAY);
         notificationHint.setPadding(0, dp(4), 0, dp(8));
         root.addView(notificationHint);
+    }
+
+    private void buildDiagnosticSection(LinearLayout root) {
+        addSectionHeader(root, R.string.section_diagnostic_logs, dp(24));
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        Switch softwareCompatSwitch = new Switch(this);
+        softwareCompatSwitch.setText(R.string.software_compat_rendering_title);
+        softwareCompatSwitch.setTextSize(14);
+        softwareCompatSwitch.setPadding(0, dp(8), 0, 0);
+        softwareCompatSwitch.setChecked(prefs.getBoolean(
+                MainActivity.KEY_SOFTWARE_COMPAT_RENDERING, true));
+        softwareCompatSwitch.setOnCheckedChangeListener((v, checked) -> {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(MainActivity.KEY_SOFTWARE_COMPAT_RENDERING, checked)
+                    .apply();
+            ExtendedDisplayController.resetAutomaticRequest();
+            Toast.makeText(this, R.string.software_compat_rendering_restart_toast,
+                    Toast.LENGTH_SHORT).show();
+        });
+        root.addView(softwareCompatSwitch);
+
+        TextView softwareCompatHint = new TextView(this);
+        softwareCompatHint.setText(R.string.software_compat_rendering_summary);
+        softwareCompatHint.setTextSize(12);
+        softwareCompatHint.setTextColor(Color.GRAY);
+        softwareCompatHint.setPadding(0, dp(4), 0, dp(8));
+        root.addView(softwareCompatHint);
+
+        Button exportButton = new Button(this);
+        exportButton.setText(R.string.diag_export_logs);
+        exportButton.setOnClickListener(v -> exportDiagnosticLogs());
+        root.addView(exportButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView hint = new TextView(this);
+        hint.setText(R.string.diag_export_hint);
+        hint.setTextSize(12);
+        hint.setTextColor(Color.GRAY);
+        hint.setPadding(0, dp(4), 0, dp(8));
+        root.addView(hint);
+    }
+
+    private void exportDiagnosticLogs() {
+        DiagnosticFileLog.log(Log.INFO, "AnlandDiag", "export-requested");
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "anland-diagnostic.log");
+        try {
+            startActivityForResult(intent, REQ_EXPORT_DIAGNOSTIC_LOGS);
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.toast_no_picker, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exportDiagnosticLogsToUri(final Uri uri) {
+        final Context appContext = getApplicationContext();
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        Thread worker = new Thread(() -> {
+            boolean success = false;
+            try (java.io.OutputStream out =
+                         appContext.getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new java.io.IOException("no output stream");
+                success = DiagnosticFileLog.writeSnapshotForExport(out);
+            } catch (Exception e) {
+                success = false;
+                Log.w(TAG, "diagnostic log export failed", e);
+            }
+            final boolean exportOk = success;
+            mainHandler.post(() -> Toast.makeText(appContext,
+                    exportOk ? R.string.diag_export_done : R.string.diag_export_failed,
+                    Toast.LENGTH_SHORT).show());
+        }, "anland-diag-export");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     // ============================================================
@@ -2274,6 +2355,8 @@ public class SettingsActivity extends Activity {
             importController(uri);
         } else if (requestCode == REQ_EXPORT_FCL_CONTROLLER) {
             exportController(uri);
+        } else if (requestCode == REQ_EXPORT_DIAGNOSTIC_LOGS) {
+            exportDiagnosticLogsToUri(uri);
         }
     }
 

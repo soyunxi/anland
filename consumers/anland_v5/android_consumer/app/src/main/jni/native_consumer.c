@@ -10,9 +10,11 @@
 #include <jni.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -40,8 +42,10 @@
  * Java and native lines line up by time. t= is CLOCK_MONOTONIC ms, equal to
  * SystemClock.uptimeMillis(). Never logs pointers to buffers, input or pixels. */
 #define DIAG_TAG "AnlandDiag"
-#define DIAG_I(...) __android_log_print(ANDROID_LOG_INFO, DIAG_TAG, __VA_ARGS__)
-#define DIAG_W(...) __android_log_print(ANDROID_LOG_WARN, DIAG_TAG, __VA_ARGS__)
+static void diag_file_log(int level, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+#define DIAG_I(...) diag_file_log(ANDROID_LOG_INFO, __VA_ARGS__)
+#define DIAG_W(...) diag_file_log(ANDROID_LOG_WARN, __VA_ARGS__)
 #define DIAG_EARLY 5
 #define DIAG_PERIOD 300
 #define DIAG_WINDOW_NS (1000ULL * 1000ULL * 1000ULL)
@@ -89,6 +93,10 @@ static void diag_op_init(struct diag_op *o)
 /* Saved JVM reference for event-thread JNI callbacks. Process-global (the JVM is);
  * the per-thread env is attached as needed. Callback targets are per instance. */
 static JavaVM *g_jvm = NULL;
+/* Cached in JNI_OnLoad; read-only until JNI_OnUnload, so event/render threads
+ * only need to attach an env and never perform class/method lookup. */
+static _Atomic(jclass) g_diag_log_class = NULL;
+static _Atomic(jmethodID) g_diag_log_method = NULL;
 
 /* ANativeWindow hidden-API function pointers: loaded once, read-only afterwards, so
  * safe to share across instances. */
@@ -212,6 +220,118 @@ static bool clear_jni_exception(JNIEnv *env)
     return true;
 }
 
+/* Native threads attach once and stay attached until they exit. The TLS
+ * destructor detaches only threads marked after a successful attach here;
+ * already-attached threads reuse their env and are left alone. If the key
+ * cannot be created, callers must detach when they finish using the env. */
+static pthread_key_t g_jni_detach_key;
+static pthread_once_t g_jni_detach_key_once = PTHREAD_ONCE_INIT;
+static bool g_jni_detach_key_ready;
+static char g_jni_thread_marker;
+
+static void detach_jni_thread_on_exit(void *unused)
+{
+    (void)unused;
+    JavaVM *vm = g_jvm;
+    if (vm)
+        (*vm)->DetachCurrentThread(vm);
+}
+
+static void create_jni_detach_key(void)
+{
+    if (pthread_key_create(&g_jni_detach_key, detach_jni_thread_on_exit) == 0)
+        g_jni_detach_key_ready = true;
+}
+
+static JNIEnv *get_jni_env(bool *detach_on_return)
+{
+    if (detach_on_return)
+        *detach_on_return = false;
+    JavaVM *vm = g_jvm;
+    if (!vm)
+        return NULL;
+    JNIEnv *env = NULL;
+    jint status = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_OK && env)
+        return env;
+    if (status != JNI_EDETACHED)
+        return NULL;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK || !env)
+        return NULL;
+    pthread_once(&g_jni_detach_key_once, create_jni_detach_key);
+    if (g_jni_detach_key_ready
+            && pthread_setspecific(g_jni_detach_key, &g_jni_thread_marker) == 0)
+        return env;
+    if (detach_on_return) {
+        *detach_on_return = true;
+        return env;
+    }
+    (*vm)->DetachCurrentThread(vm);
+    return NULL;
+}
+
+static void release_jni_env(bool detach_on_return)
+{
+    if (detach_on_return && g_jvm)
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+}
+
+/* Formats one native diagnostic line into a bounded stack buffer, emits it to
+ * logcat once, and forwards it to DiagnosticFileLog.logNative so native and
+ * Java events share the same asynchronous file writer without double-evaluating
+ * format arguments. The Java side only enqueues, never does file I/O. */
+static void diag_file_log(int level, const char *fmt, ...)
+{
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    if (len < 0)
+        return;
+    msg[sizeof(msg) - 1] = '\0';
+    __android_log_write(level, DIAG_TAG, msg);
+
+    JavaVM *vm = g_jvm;
+    jclass cls = atomic_load_explicit(&g_diag_log_class, memory_order_acquire);
+    jmethodID method = atomic_load_explicit(&g_diag_log_method, memory_order_acquire);
+    if (!vm || !cls || !method)
+        return;
+
+    bool detach = false;
+    JNIEnv *env = get_jni_env(&detach);
+    if (!env)
+        return;
+
+    if ((*env)->ExceptionCheck(env)) {
+        release_jni_env(detach);
+        return;
+    }
+
+    /* Current format strings are ASCII literals/numbers, but future arguments
+     * may contain arbitrary bytes. Convert one byte per jchar so every
+     * non-ASCII byte becomes U+FFFD instead of passing possibly invalid or
+     * truncated UTF-8 to NewStringUTF, which aborts the process. */
+    jchar jbuf[sizeof(msg)];
+    size_t msg_len = strnlen(msg, sizeof(msg));
+    jsize jmsg_len = 0;
+    for (size_t i = 0; i < msg_len; i++) {
+        unsigned char byte = (unsigned char)msg[i];
+        jbuf[jmsg_len++] = byte < 0x80 ? (jchar)byte : (jchar)0xFFFD;
+    }
+    jstring jmsg = (*env)->NewString(env, jbuf, jmsg_len);
+    if (!jmsg) {
+        clear_jni_exception(env);
+    } else {
+        if (!clear_jni_exception(env)) {
+            (*env)->CallStaticVoidMethod(env, cls, method, (jint)level, jmsg);
+            clear_jni_exception(env);
+        }
+        (*env)->DeleteLocalRef(env, jmsg);
+    }
+    release_jni_env(detach);
+}
+
 static jmethodID callback_method(JNIEnv *env, jobject target, const char *name,
                                  const char *signature)
 {
@@ -248,11 +368,13 @@ static int reject_display(struct consumer_state *s, int error)
         LOGE("Could not apply projection buffer rotation");
     else
         LOGE("HDR connection rejected (error=%d)", error);
-    JNIEnv *env = NULL;
-    if (!s->direct_parent && s->running && g_jvm &&
-            (*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == 0) {
-        call_display_error(env, s->activity_obj, error);
-        (*g_jvm)->DetachCurrentThread(g_jvm);
+    if (!s->direct_parent && s->running) {
+        bool detach = false;
+        JNIEnv *env = get_jni_env(&detach);
+        if (env) {
+            call_display_error(env, s->activity_obj, error);
+            release_jni_env(detach);
+        }
     }
     return CONNECT_DISPLAY_REJECTED;
 }
@@ -666,8 +788,9 @@ static void *event_thread_func(void *arg)
     struct consumer_state *s = arg;
     LOGI("event thread started");
 
-    JNIEnv *env = NULL;
-    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != 0) {
+    bool detach = false;
+    JNIEnv *env = get_jni_env(&detach);
+    if (!env) {
         LOGE("event thread: AttachCurrentThread failed");
         return NULL;
     }
@@ -751,7 +874,7 @@ static void *event_thread_func(void *arg)
         }
     }
 
-    (*g_jvm)->DetachCurrentThread(g_jvm);
+    release_jni_env(detach);
     LOGI("event thread stopped");
     return NULL;
 }
@@ -1490,8 +1613,9 @@ static void on_fallback(void *userdata)
     if (!s->running)
         return;
 
-    JNIEnv *env = NULL;
-    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != JNI_OK)
+    bool detach = false;
+    JNIEnv *env = get_jni_env(&detach);
+    if (!env)
         return;
     set_clip_transport(env, s->clipboard_obj, 0);
     jmethodID method = callback_method(env, s->activity_obj, "onFallback", "()V");
@@ -1499,7 +1623,7 @@ static void on_fallback(void *userdata)
         (*env)->CallVoidMethod(env, s->activity_obj, method);
         clear_jni_exception(env);
     }
-    (*g_jvm)->DetachCurrentThread(g_jvm);
+    release_jni_env(detach);
 }
 
 static void on_exit_fallback(void *userdata)
@@ -1527,10 +1651,11 @@ static void on_exit_fallback(void *userdata)
     send_hdr_controls_locked(s);
     pthread_mutex_unlock(&s->input_lock);
 
-    JNIEnv *env = NULL;
-    if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+    bool detach = false;
+    JNIEnv *env = get_jni_env(&detach);
+    if (env) {
         set_clip_transport(env, s->clipboard_obj, epoch);
-        (*g_jvm)->DetachCurrentThread(g_jvm);
+        release_jni_env(detach);
     }
     start_event_thread(s);
 }
@@ -1558,8 +1683,8 @@ static void *render_thread_func(void *arg)
                     atomic_fetch_add_explicit(&s->diag_connect.err, 1, memory_order_relaxed);
                 const int level = diag_gate(s, &s->diag_connect, rc < 0, rc == 0, now);
                 if (level)
-                    __android_log_print(
-                        level == 2 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, DIAG_TAG,
+                    diag_file_log(
+                        level == 2 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
                         "native connect t=%llu p=%d gen=%llu rc=%d dur_us=%llu screen=%dx%d "
                         "bufs=%d fmt=%u n=%llu err=%llu",
                         (unsigned long long)(now / 1000000ULL), s->is_primary,
@@ -1705,14 +1830,15 @@ static void *render_thread_func(void *arg)
             if (!s->direct_sent)
                 send_secondary_resources(s->direct_parent, s->direct_epoch,
                                          s->direct_id, s->direct_serial, NULL);
-            JNIEnv *env = NULL;
-            if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+            bool detach = false;
+            JNIEnv *env = get_jni_env(&detach);
+            if (env) {
                 jmethodID method = callback_method(env, s->activity_obj, "onFallback", "()V");
                 if (method) {
                     (*env)->CallVoidMethod(env, s->activity_obj, method);
                     clear_jni_exception(env);
                 }
-                (*g_jvm)->DetachCurrentThread(g_jvm);
+                release_jni_env(detach);
             }
         }
     }
@@ -1726,7 +1852,46 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved)
 {
     (void)reserved;
     g_jvm = vm;
+
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env) {
+        jclass local = (*env)->FindClass(env, "com/anland/consumer/DiagnosticFileLog");
+        if (!local) {
+            clear_jni_exception(env);
+        } else {
+            jmethodID method = (*env)->GetStaticMethodID(
+                    env, local, "logNative", "(ILjava/lang/String;)V");
+            if (clear_jni_exception(env) || !method) {
+                /* Keep logcat diagnostics working even if the bridge is unavailable. */
+            } else {
+                jclass global = (jclass)(*env)->NewGlobalRef(env, local);
+                if (clear_jni_exception(env) || !global) {
+                    if (global)
+                        (*env)->DeleteGlobalRef(env, global);
+                } else {
+                    atomic_store_explicit(&g_diag_log_class, global,
+                                          memory_order_release);
+                    atomic_store_explicit(&g_diag_log_method, method,
+                                          memory_order_release);
+                }
+            }
+            (*env)->DeleteLocalRef(env, local);
+        }
+    }
     return JNI_VERSION_1_6;
+}
+
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved)
+{
+    (void)reserved;
+    jclass cls = atomic_exchange_explicit(&g_diag_log_class, NULL,
+                                          memory_order_acq_rel);
+    atomic_store_explicit(&g_diag_log_method, NULL, memory_order_release);
+    if (!cls)
+        return;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env)
+        (*env)->DeleteGlobalRef(env, cls);
 }
 
 static void stop_pipeline(JNIEnv *env, struct consumer_state *s)

@@ -10,6 +10,8 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Toast;
 
 import java.util.List;
@@ -89,7 +91,20 @@ final class ExtendedDisplayController implements DisplayManager.DisplayListener 
             MainActivity.applyHdrBrightness(output.pipeline, prefs);
     }
 
+    static boolean isWindowHardwareAccelerated(Activity activity) {
+        Window window = activity == null ? null : activity.getWindow();
+        return window != null
+                && (window.getAttributes().flags
+                        & WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) != 0;
+    }
+
     boolean start(Context visibleContext, int displayId, int preferredRate) {
+        if (!isWindowHardwareAccelerated(owner)) {
+            lastRequestedDisplay = displayId;
+            Toast.makeText(visibleContext, R.string.projection_extend_requires_hw_accel,
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
         if (current != null)
             return current == this && target.getDisplayId() == displayId;
         for (Display display : ProjectionController.choices(owner, owner.getDisplay())) {

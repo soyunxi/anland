@@ -7,6 +7,14 @@
     <string name="section_connection">连接</string>
     <string name="section_resolution">显示分辨率</string>
     <string name="section_notification">设置通知</string>
+    <string name="section_diagnostic_logs">诊断日志</string>
+    <string name="diag_export_logs">导出诊断日志</string>
+    <string name="diag_export_hint">将当前轮转诊断日志合并导出为一个文本文件，无需存储权限。</string>
+    <string name="diag_export_done">已导出诊断日志</string>
+    <string name="diag_export_failed">无法导出诊断日志</string>
+    <string name="software_compat_rendering_title">软件兼容窗口绘制</string>
+    <string name="software_compat_rendering_summary">开启（默认）：保持兼容性所需的软件窗口绘制；关闭：重新启用硬件加速窗口绘制，使扩展桌面 TextureView 可恢复硬件加速。需完全重启 Anland 后生效。</string>
+    <string name="software_compat_rendering_restart_toast">需完全重启 Anland 后生效。</string>
     <!-- Settings home: category rows and back navigation -->
     <string name="nav_back">‹ 返回</string>
     <string name="cat_keyboard_title">键盘与按键</string>
@@ -456,6 +464,7 @@
     <string name="projection_extend_active">桌面已扩展到 %1$s</string>
     <string name="projection_extend_stop">停止扩展</string>
     <string name="projection_extend_failed">无法将 KWin 桌面扩展到所选显示器。</string>
+    <string name="projection_extend_requires_hw_accel">扩展屏幕模式需要硬件加速主窗口。请在设置中关闭「软件兼容窗口绘制」并完全重启 Anland。</string>
     <string name="projection_open_desktop">进入 Anland 桌面</string>
 
     <!-- FCL 控制器 -->

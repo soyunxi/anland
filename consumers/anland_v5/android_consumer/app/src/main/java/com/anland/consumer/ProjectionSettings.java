@@ -15,6 +15,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Switch;
+import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -343,6 +344,16 @@ final class ProjectionSettings extends LinearLayout implements DisplayManager.Di
             return;
         MainActivity owner = MainActivity.windowForSocket(selected);
         boolean extended = extend.isChecked();
+        if (extended) {
+            boolean hardwareAccelerated = owner != null
+                    ? ExtendedDisplayController.isWindowHardwareAccelerated(owner)
+                    : !prefs.getBoolean(MainActivity.KEY_SOFTWARE_COMPAT_RENDERING, true);
+            if (!hardwareAccelerated) {
+                Toast.makeText(settings, R.string.projection_extend_requires_hw_accel,
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+        }
         if (owner == null)
             SecondaryActivity.Projection.launch(settings, selected, name, displayId, extended);
         else if (extended)

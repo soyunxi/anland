@@ -8,6 +8,14 @@
     <string name="section_connection">Connection</string>
     <string name="section_resolution">Display Resolution</string>
     <string name="section_notification">Settings Notification</string>
+    <string name="section_diagnostic_logs">Diagnostic Logs</string>
+    <string name="diag_export_logs">Export diagnostic logs</string>
+    <string name="diag_export_hint">Merge the current rotating diagnostic log files into one text file. No storage permission is required.</string>
+    <string name="diag_export_done">Diagnostic logs exported</string>
+    <string name="diag_export_failed">Could not export diagnostic logs</string>
+    <string name="software_compat_rendering_title">Software-compatible window rendering</string>
+    <string name="software_compat_rendering_summary">On (default): keep the compatibility software window drawing. Off: re-enable hardware-accelerated window drawing so the extended desktop TextureView can use hardware acceleration. Takes effect only after completely restarting Anland.</string>
+    <string name="software_compat_rendering_restart_toast">Restart Anland completely to apply this change.</string>
 
     <!-- Settings home: category rows and back navigation -->
     <string name="nav_back">‹ Back</string>
@@ -472,6 +480,7 @@
     <string name="projection_extend_active">Desktop extended to %1$s</string>
     <string name="projection_extend_stop">Stop extending</string>
     <string name="projection_extend_failed">Could not extend the KWin desktop to the selected display.</string>
+    <string name="projection_extend_requires_hw_accel">Extended desktop requires hardware-accelerated window drawing. Turn off Software-compatible window rendering in Settings and restart Anland completely.</string>
     <string name="projection_open_desktop">Open Anland desktop</string>
 
     <!-- FCL Controller -->

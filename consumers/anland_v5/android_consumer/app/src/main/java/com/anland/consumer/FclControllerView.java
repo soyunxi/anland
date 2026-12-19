@@ -69,6 +69,16 @@ public class FclControllerView extends FrameLayout {
     private static final long DIAG_LAYERS_GAP_MS = 500L;
     private static final String PREFS_NAME = "anland_settings";
 
+    private static void diagLogI(String msg) {
+        Log.i(DIAG_TAG, msg);
+        DiagnosticFileLog.log(Log.INFO, DIAG_TAG, msg);
+    }
+
+    private static void diagLogW(String msg) {
+        Log.w(DIAG_TAG, msg);
+        DiagnosticFileLog.log(Log.WARN, DIAG_TAG, msg);
+    }
+
     public static final int FCL_MOUSE_LEFT = 1000;
     public static final int FCL_MOUSE_MIDDLE = 1001;
     public static final int FCL_MOUSE_RIGHT = 1002;
@@ -266,7 +276,7 @@ public class FclControllerView extends FrameLayout {
                     if (isButton) diagSeenBtnStates |= stateBit;
                     else diagSeenDirStates |= stateBit;
                     diagLastDrawWarnMs = diagNow;
-                    Log.w(DIAG_TAG, "fcl draw t=" + diagNow
+                    diagLogW("fcl draw t=" + diagNow
                             + " kind=" + (isButton ? "btn" : "dir")
                             + " n=" + n
                             + " canvasHw=" + canvasHw
@@ -293,7 +303,7 @@ public class FclControllerView extends FrameLayout {
                 if (isButton) diagSeenBtnStates |= stateBit;
                 else diagSeenDirStates |= stateBit;
                 diagLastDrawInfoMs = diagNow;
-                Log.i(DIAG_TAG, "fcl draw t=" + diagNow
+                diagLogI("fcl draw t=" + diagNow
                         + " kind=" + (isButton ? "btn" : "dir")
                         + " n=" + n
                         + " canvasHw=" + canvasHw
@@ -546,7 +556,7 @@ public class FclControllerView extends FrameLayout {
         if (prev != visibility) {
             long diagNow = diagAcquireLogTime();
             if (diagNow >= 0L) {
-                Log.i(DIAG_TAG, "fcl vis t=" + diagNow
+                diagLogI("fcl vis t=" + diagNow
                         + " from=" + diagVisName(prev) + " to=" + diagVisName(visibility)
                         + " attached=" + isAttachedToWindow()
                         + " hasCtrl=" + (controller != null)
@@ -726,7 +736,7 @@ public class FclControllerView extends FrameLayout {
         super.onAttachedToWindow();
         long diagNow = diagAcquireLogTime();
         if (diagNow >= 0L) {
-            Log.i(DIAG_TAG, "fcl attach t=" + diagNow
+            diagLogI("fcl attach t=" + diagNow
                     + " vis=" + diagVisName(getVisibility())
                     + " viewHw=" + isHardwareAccelerated()
                     + " viewLayer=" + diagLayerName(getLayerType())
@@ -740,7 +750,7 @@ public class FclControllerView extends FrameLayout {
     protected void onDetachedFromWindow() {
         long diagNow = diagAcquireLogTime();
         if (diagNow >= 0L) {
-            Log.i(DIAG_TAG, "fcl detach t=" + diagNow
+            diagLogI("fcl detach t=" + diagNow
                     + " vis=" + diagVisName(getVisibility())
                     + " children=" + getChildCount()
                     + " draws=" + diagBtnDrawCount + "/" + diagDirDrawCount
@@ -770,7 +780,7 @@ public class FclControllerView extends FrameLayout {
             if (hadControls) {
                 long diagNow = diagAcquireLogTime();
                 if (diagNow >= 0L) {
-                    Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+                    diagLogI("fcl rebuild t=" + diagNow
                             + " ctrl=none cleared=true");
                 }
             }
@@ -784,7 +794,7 @@ public class FclControllerView extends FrameLayout {
             pendingRebuild = true;
             long diagNow = diagAcquireLogTime();
             if (diagNow >= 0L) {
-                Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+                diagLogI("fcl rebuild t=" + diagNow
                         + " ctrl=" + controller.id + " deferred=true size=" + w + "x" + h
                         + " vis=" + diagVisName(getVisibility()));
             }
@@ -823,7 +833,7 @@ public class FclControllerView extends FrameLayout {
         }
         long diagNow = diagAcquireLogTime();
         if (diagNow >= 0L) {
-            Log.i(DIAG_TAG, "fcl rebuild t=" + diagNow
+            diagLogI("fcl rebuild t=" + diagNow
                     + " ctrl=" + controller.id
                     + " size=" + w + "x" + h
                     + " vis=" + diagVisName(getVisibility())
@@ -1020,7 +1030,7 @@ public class FclControllerView extends FrameLayout {
                     diagLastViewLayer = viewLayer;
                     diagLastViewHw = viewHw;
                     diagLastLayersLogMs = diagNow;
-                    Log.i(DIAG_TAG, "fcl layers t=" + diagNow
+                    diagLogI("fcl layers t=" + diagNow
                             + " size=" + w + "x" + h
                             + " swSwitch=" + SOFTWARE_CONTROL_LAYERS
                             + " viewLayer=" + diagLayerName(viewLayer)
